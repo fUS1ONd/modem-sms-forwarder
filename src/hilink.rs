@@ -2,10 +2,7 @@
 
 use roxmltree::{Document, Node};
 use std::time::Duration;
-use ureq::{
-    Agent,
-    tls::{RootCerts, TlsConfig, TlsProvider},
-};
+use ureq::Agent;
 
 const TOKEN: &str = "__RequestVerificationToken";
 const SESSION: &str = "/api/webserver/SesTokInfo";
@@ -227,12 +224,7 @@ fn diagnose(
         .max_redirects(0)
         .timeout_connect(Some(connect))
         .timeout_global(Some(request))
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(crate::tls::system_tls_config())
         .build()
         .new_agent();
     let mut client = Client {
