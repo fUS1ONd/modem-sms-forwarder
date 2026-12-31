@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
+pub mod forwarding;
 pub mod hilink;
 mod secrets;
+mod sms;
 pub mod telegram;
 mod tls;
 pub use secrets::{ProxyCredentials, SecretString, Secrets};

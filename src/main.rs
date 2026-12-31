@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod service;
+
 use modem_sms_forwarder::{
     Config, Secrets, hilink,
     telegram::{self, DeliveryError},
@@ -29,7 +31,7 @@ fn parse_config_and_secrets<'a>(
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "Использование: modem-sms-forwarder --version | check-modem --config <PATH> | check-config --config <PATH> --secrets-file <PATH> | test-telegram --config <PATH> --secrets-file <PATH>";
+    let usage = "Использование: modem-sms-forwarder --version | run --config <PATH> --secrets-file <PATH> | check-modem --config <PATH> | check-config --config <PATH> --secrets-file <PATH> | test-telegram --config <PATH> --secrets-file <PATH>";
     match args.as_slice() {
         [flag] if flag == "--version" || flag == "-V" => {
             println!("modem-sms-forwarder {}", env!("CARGO_PKG_VERSION"));
@@ -47,6 +49,28 @@ fn run() -> Result<(), String> {
                     return Err(format!("modem=error reason={reason} duration_ms={elapsed}"));
                 }
             }
+        }
+        [cmd, first, first_val, second, second_val] if cmd == "run" => {
+            service::install_panic_handler();
+            let (config, secrets) = parse_config_and_secrets(
+                first, first_val, second, second_val, usage,
+            )
+            .map_err(|error| {
+                let diagnostic = if error.starts_with("Неизвестный параметр") {
+                    "Неизвестный параметр TOML"
+                } else {
+                    &error
+                };
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event":"startup", "version":env!("CARGO_PKG_VERSION"), "config":"invalid",
+                        "level":"error", "error":diagnostic
+                    })
+                );
+                service::failure("configuration")
+            })?;
+            service::run(config, secrets)?;
         }
         [cmd, first, first_val, second, second_val] if cmd == "check-config" => {
             parse_config_and_secrets(first, first_val, second, second_val, usage)?;

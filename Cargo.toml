@@ -8,6 +8,8 @@ license = "MIT"
 unsafe_code = "forbid"
 
 [dependencies]
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+ring = "0.17"
 jiff-tzdb = "1"
 roxmltree = "0.21.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -25,3 +27,4 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook = "0.4"
