@@ -46,6 +46,10 @@ jobs:
         run: |
           echo "linux/${{ matrix.arch }} — ${{ matrix.mode }}"
           scripts/verify-container.sh linux/${{ matrix.arch }}
+      - name: Проверить граничные случаи контейнера и CI
+        run: |
+          python3 -c 'import yaml' || python3 -m pip install PyYAML
+          scripts/verify-container-edge-cases.sh linux/${{ matrix.arch }}
       - name: Сохранить проверенный образ
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'fUS1ONd/modem-sms-forwarder'
         run: docker save -o ${{ matrix.arch }}.tar localhost/modem-sms-forwarder:verify-${{ matrix.arch }}
@@ -73,6 +77,7 @@ jobs:
           merge-multiple: true
       - name: Собрать индекс из проверенных образов
         run: |
+          echo "SHA_TAG=sha-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
           podman manifest create localhost/forwarder
           for arch in amd64 arm64; do
             podman load -i "$arch.tar"
@@ -83,23 +88,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          tag="sha-${GITHUB_SHA:0:7}"
-          for ref in "$tag" dev; do
+          trap 'podman logout ghcr.io || true' EXIT
+          for ref in "$SHA_TAG" dev; do
             podman manifest push --all --digestfile "$ref.digest" localhost/forwarder "docker://$IMAGE:$ref"
           done
           digest=$(cat dev.digest)
-          test "$digest" = "$(cat "$tag.digest")"
+          test "$digest" = "$(cat "$SHA_TAG.digest")"
           {
             printf 'Коммит %s\n\n' "$GITHUB_SHA"
             printf 'Индекс %s@%s\n\n' "$IMAGE" "$digest"
-            printf 'Теги dev и %s\n\n' "$tag"
+            printf 'Теги dev и %s\n\n' "$SHA_TAG"
             echo "Запуск прошёл на linux/amd64 (нативно) и linux/arm64 (QEMU)."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Проверить публичный доступ к обоим тегам и архитектурам
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
           mkdir -p "$DOCKER_CONFIG"
-          for tag in dev "sha-${GITHUB_SHA:0:7}"; do
+          for tag in dev "$SHA_TAG"; do
             docker buildx imagetools inspect "$IMAGE:$tag" --raw > index.json
             test "sha256:$(sha256sum index.json | cut -d' ' -f1)" = "$(cat dev.digest)"
             for arch in amd64 arm64; do

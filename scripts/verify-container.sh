@@ -2,9 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-case ${1:-} in
+usage() {
+    echo "Использование: $0 linux/amd64|linux/arm64" >&2
+    exit 2
+}
+[ "$#" -eq 1 ] || usage
+case "$1" in
     linux/amd64|linux/arm64) platform=$1 ;;
-    *) echo "Использование: $0 linux/amd64|linux/arm64" >&2; exit 2 ;;
+    *) usage ;;
 esac
 image="localhost/modem-sms-forwarder:verify-${platform#linux/}"
 docker buildx build --platform "$platform" --load --provenance=false -t "$image" .
@@ -21,10 +26,21 @@ echo "$platform — $version"
 SH
 docker image inspect -f 'Образ — {{.Size}} байт' "$image"
 
+work=
+container=
+cleanup() {
+    if [[ -n $container ]]; then
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    fi
+    if [[ -n $work ]]; then
+        rm -rf "$work"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 work=$(mktemp -d "$PWD/verify-XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
 container=$(docker create --platform "$platform" "$image" --version)
-trap 'docker rm "$container" >/dev/null; rm -rf "$work"' EXIT
 docker export "$container" | tar -tf - > "$work/files"
 if grep -Eq '(^|/)(config\.toml|secrets\.env)$' "$work/files"; then
     echo "В образ попали локальные настройки" >&2
@@ -60,7 +76,10 @@ expect_denied() {
         echo "Неожиданный доступ к секретам" >&2
         exit 1
     fi
-    [[ $output == *'--secrets-file'*0600* ]]
+    if [[ $output != *'--secrets-file'*0600* ]]; then
+        printf '%s\n' "$output" >&2
+        return 1
+    fi
 }
 expect_denied "$((APP_UID + 1))"
 chmod 644 "$work/secrets.env"
