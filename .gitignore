@@ -1,0 +1,14 @@
+/target/
+/.scratch/
+.env
+.env.*
+!.env.example
+secrets.env
+secrets.env.*
+!secrets.env.example
+/config.toml
+/deploy/config.toml
+*.local.toml
+*.log
+*.pem
+*.key
