@@ -4,6 +4,7 @@ use roxmltree::{Document, Node};
 use std::time::Duration;
 use ureq::Agent;
 
+const PAGE_SIZE: usize = 50;
 const TOKEN: &str = "__RequestVerificationToken";
 const SESSION: &str = "/api/webserver/SesTokInfo";
 const STATUS: &str = "/api/monitoring/status";
@@ -35,7 +36,7 @@ impl Error {
 
 pub(crate) struct Client<'a> {
     agent: Agent,
-    sleep: &'a mut dyn FnMut(Duration),
+    session_retry: Option<&'a mut dyn FnMut(Duration)>,
     retries_left: u8,
     base: &'a str,
     cookie: String,
@@ -148,7 +149,7 @@ impl<'a> Client<'a> {
         base: &'a str,
         connect: Duration,
         request: Duration,
-        sleep: &'a mut dyn FnMut(Duration),
+        session_retry: Option<&'a mut dyn FnMut(Duration)>,
     ) -> Self {
         let agent = Agent::config_builder()
             .proxy(None)
@@ -161,8 +162,8 @@ impl<'a> Client<'a> {
             .new_agent();
         Self {
             agent,
-            sleep,
-            retries_left: 2,
+            retries_left: if session_retry.is_some() { 2 } else { 0 },
+            session_retry,
             base: base.trim_end_matches('/'),
             cookie: String::new(),
             token: String::new(),
@@ -170,8 +171,6 @@ impl<'a> Client<'a> {
     }
 
     fn begin_read(&mut self) -> Result<()> {
-        // В рабочем цикле повторяем весь обход после паузы, чтобы не смешивать сессии.
-        self.retries_left = 0;
         if self.cookie.is_empty() {
             self.session()?;
         }
@@ -194,17 +193,16 @@ impl<'a> Client<'a> {
         })?;
         let mut rows = Vec::new();
         let mut indices = std::collections::HashSet::new();
-        const SIZE: usize = 50;
         loop {
-            let page = self.list(scan.pages + 1, SIZE as u32, parse_sms)?;
+            let page = self.list(scan.pages + 1, PAGE_SIZE as u32, parse_sms)?;
             scan.pages += 1;
             scan.records += page.len();
-            if page.len() != SIZE.min(total as usize - rows.len())
+            if page.len() != PAGE_SIZE.min(total as usize - rows.len())
                 || page.iter().any(|sms| !indices.insert(sms.index))
             {
                 return Err(Error::InvalidResponse);
             }
-            let end = page.len() < SIZE
+            let end = page.len() < PAGE_SIZE
                 || boundary.is_some_and(|id| page.iter().any(|sms| sms.identity() == id));
             rows.extend(page);
             if end {
@@ -214,8 +212,8 @@ impl<'a> Client<'a> {
         // Сдвиг может сохранить и общий счётчик, и уникальность индексов.
         if scan.pages > 1 {
             for i in 0..scan.pages {
-                let check = self.list(i + 1, SIZE as u32, parse_sms)?;
-                if check != rows[i * SIZE..rows.len().min((i + 1) * SIZE)] {
+                let check = self.list(i + 1, PAGE_SIZE as u32, parse_sms)?;
+                if check != rows[i * PAGE_SIZE..rows.len().min((i + 1) * PAGE_SIZE)] {
                     return Err(Error::InvalidResponse);
                 }
             }
@@ -231,9 +229,12 @@ impl<'a> Client<'a> {
     ) -> Result<T> {
         loop {
             match self.once(path, body, &parse) {
-                Err(Error::Session) if self.retries_left > 0 => {
+                Err(Error::Session)
+                    if self.retries_left > 0
+                        && let Some(sleep) = &mut self.session_retry =>
+                {
                     self.retries_left -= 1;
-                    (self.sleep)(Duration::from_secs(1));
+                    sleep(Duration::from_secs(1));
                     if path != SESSION {
                         self.session()?;
                     }
@@ -375,7 +376,7 @@ fn diagnose(
     request: Duration,
     mut sleep: impl FnMut(Duration),
 ) -> Result<String> {
-    let mut client = Client::new(base, connect, request, &mut sleep);
+    let mut client = Client::new(base, connect, request, Some(&mut sleep));
     client.session()?;
     let [inbox, unread, max, sim, sim_unread, sim_max] =
         client.request("/api/sms/sms-count", None, |root| {
@@ -389,7 +390,7 @@ fn diagnose(
             ])
         })?;
     let latest = client.list(1, 1, |_| Ok(()))?.len();
-    let page = client.list(1, 50, |_| Ok(()))?.len();
+    let page = client.list(1, PAGE_SIZE as u32, |_| Ok(()))?.len();
     let (sim_status, service_status) = client
         .request(STATUS, None, |root| {
             Ok((optional(root, "SimStatus"), optional(root, "ServiceStatus")))

@@ -532,18 +532,28 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
     // Новая SMS вставлена ниже верхней записи — её обнаружит только полная сверка при восстановлении.
     let hidden = sms_xml(2, 1, "a", "2026-02-28 11:20:00", "recovered");
     modem_count(&listener, 2);
-    modem_list(&listener, 50, &[first, hidden]);
+    let rows = [first, hidden];
+    modem_list(&listener, 50, &rows);
     let recovered = service.event("sync");
     assert_eq!(recovered["result"], "ok");
     assert_eq!(recovered["new"], 1);
     assert_eq!(service.event("delivery")["result"], "ok");
 
     service.stop();
+    let restarted = Service::start(dir.path());
+    modem_session(&listener);
+    modem_count(&listener, rows.len());
+    modem_list(&listener, 50, &rows);
+    assert_eq!(restarted.event("sync")["queue_depth"], 1);
+    assert_eq!(restarted.event("delivery")["result"], "ok");
+    restarted.stop();
+
     proxy_stop.store(true, Ordering::Release);
     tg_stop.store(true, Ordering::Release);
     proxy_handle.join().unwrap();
     let reqs = tg_handle.join().unwrap();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[2].body.contains("MARKER_first"));
     let first_text = serde_json::from_str::<Value>(&reqs[0].body).unwrap()["text"]
         .as_str()
         .unwrap()
@@ -759,13 +769,16 @@ fn periodic_sync_finds_a_read_replacement_below_unchanged_head() {
         &path,
         fs::read_to_string(&path).unwrap().replace(
             "full_sync_interval_secs = 300",
-            "full_sync_interval_secs = 1",
+            "full_sync_interval_secs = 2",
         ),
     )
     .unwrap();
     let service = Service::start(dir.path());
     modem_session(&listener);
     for (text, depth) in [("before", 0), ("after", 1)] {
+        if text == "after" {
+            modem_list(&listener, 1, &[sms_xml(2, 1, "test", "", "head")]);
+        }
         modem_count(&listener, 2);
         modem_list(
             &listener,
@@ -809,6 +822,10 @@ fn shifted_pages_truncated_xml_and_session_loss_never_commit_partial_startup() {
     rows.push(sms_xml(52, 0, "test", "", "inserted"));
     modem_page(&listener, 2, 50, &rows[50..]);
     modem_list(&listener, 50, &rows[..50]);
+    failed("invalid_response");
+
+    first_page(&rows);
+    modem_page(&listener, 2, 50, &[]);
     failed("invalid_response");
 
     for (body, error) in [

@@ -95,7 +95,7 @@ impl<'a> Formatter<'a> {
 #[derive(Default)]
 pub(crate) struct Inbox {
     seen: std::collections::HashSet<Identity>,
-    pub latest: Option<Identity>,
+    latest: Option<Identity>,
     pub initialized: bool,
 }
 
@@ -107,6 +107,10 @@ pub(crate) struct Batch {
 }
 
 impl Inbox {
+    pub fn latest(&self) -> Option<Identity> {
+        self.latest
+    }
+
     pub fn changed(&self, latest: Option<&Sms>) -> bool {
         latest.map(Sms::identity) != self.latest
     }
