@@ -212,3 +212,16 @@ fn sections_must_be_tables() {
     );
     assert!(Config::parse(&input).is_err());
 }
+
+#[test]
+fn sender_names_reject_outer_spaces() {
+    for name in [" Bot", "Bot "] {
+        let input = format!("{VALID}\n[filters]\nexcluded_senders = ['{name}']");
+        assert!(
+            Config::parse(&input)
+                .err()
+                .unwrap()
+                .contains("filters.excluded_senders")
+        );
+    }
+}

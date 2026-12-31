@@ -10,11 +10,11 @@ fn run() -> Result<(), String> {
         [flag] if flag == "--version" || flag == "-V" => {
             println!("modem-sms-forwarder {}", env!("CARGO_PKG_VERSION"));
         }
-        [cmd, first, x, second, y] if cmd == "check-config" => {
+        [cmd, first, first_val, second, second_val] if cmd == "check-config" => {
             let (config, secrets) = if first == "--config" && second == "--secrets-file" {
-                (x, y)
+                (first_val, second_val)
             } else if second == "--config" && first == "--secrets-file" {
-                (y, x)
+                (second_val, first_val)
             } else {
                 return Err(usage.into());
             };

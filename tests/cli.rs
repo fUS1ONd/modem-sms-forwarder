@@ -1,4 +1,8 @@
-use std::process::Command;
+use std::{
+    fs,
+    net::TcpListener,
+    process::{Command, Output},
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_modem-sms-forwarder");
 
@@ -20,8 +24,6 @@ fn version_without_files() {
         assert!(out.stderr.is_empty());
     }
 }
-
-use std::{fs, net::TcpListener, process::Output};
 
 const CONFIG: &str = include_str!("../config.example.toml");
 const ENV: &str = "TELEGRAM_BOT_TOKEN=123:MARKER_token\nSOCKS5_USERNAME=MARKER_user\nSOCKS5_PASSWORD=MARKER_password";
@@ -109,8 +111,16 @@ fn rejects_bad_settings_without_echoing_input() {
         ),
         ("modem.invalid", "MARKER@modem.invalid", "modem.base_url"),
         ("= 300", "= 86401", "polling.full_sync_interval_secs"),
-        ("chat_id = 42", "MARKER = 'MARKER'", "строке"),
-        ("[modem]", "MARKER = 'MARKER'\n[modem]", "строке"),
+        (
+            "chat_id = 42",
+            "unknown_option = 'MARKER'",
+            "Неизвестный параметр telegram.unknown_option. Ошибка TOML",
+        ),
+        (
+            "[modem]",
+            "unknown_root = 'MARKER'\n[modem]",
+            "Неизвестный параметр unknown_root. Ошибка TOML",
+        ),
         ("chat_id = 42", "", "telegram.chat_id"),
     ] {
         rejected(check(&CONFIG.replace(from, to), ENV, 0o600), param);

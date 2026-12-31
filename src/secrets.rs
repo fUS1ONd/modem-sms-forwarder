@@ -15,9 +15,15 @@ impl fmt::Debug for SecretString {
 }
 
 #[derive(Debug)]
+pub struct ProxyCredentials {
+    pub username: SecretString,
+    pub password: SecretString,
+}
+
+#[derive(Debug)]
 pub struct Secrets {
     pub telegram_bot_token: SecretString,
-    pub proxy_credentials: Option<(SecretString, SecretString)>,
+    pub proxy_credentials: Option<ProxyCredentials>,
 }
 
 impl Secrets {
@@ -62,27 +68,15 @@ impl Secrets {
                 )
             };
             let (key, value) = line.split_once('=').ok_or_else(invalid)?;
-            let slot = match key {
-                "TELEGRAM_BOT_TOKEN" => &mut token,
-                "SOCKS5_USERNAME" => &mut username,
-                "SOCKS5_PASSWORD" => &mut password,
+            let (slot, valid) = match key {
+                "TELEGRAM_BOT_TOKEN" => (&mut token, valid_token(value)),
+                "SOCKS5_USERNAME" => (&mut username, valid_credential(value)),
+                "SOCKS5_PASSWORD" => (&mut password, valid_credential(value)),
                 _ => return Err(invalid()),
             };
             if slot.is_some() {
                 return Err(format!("Повтор параметра {key}"));
             }
-            let valid = if key == "TELEGRAM_BOT_TOKEN" {
-                value.split_once(':').is_some_and(|(id, secret)| {
-                    !id.is_empty()
-                        && id.bytes().all(|b| b.is_ascii_digit())
-                        && !secret.is_empty()
-                        && secret
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                })
-            } else {
-                (1..=255).contains(&value.len()) && !value.chars().any(char::is_control)
-            };
             if !valid {
                 return Err(format!("Недопустимый формат {key}"));
             }
@@ -93,7 +87,24 @@ impl Secrets {
         }
         Ok(Self {
             telegram_bot_token: token.ok_or("Отсутствует TELEGRAM_BOT_TOKEN")?,
-            proxy_credentials: username.zip(password),
+            proxy_credentials: username
+                .zip(password)
+                .map(|(username, password)| ProxyCredentials { username, password }),
         })
     }
+}
+
+fn valid_token(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(id, secret)| {
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && !secret.is_empty()
+            && secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+fn valid_credential(value: &str) -> bool {
+    (1..=255).contains(&value.len()) && !value.chars().any(char::is_control)
 }

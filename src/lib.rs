@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+mod secrets;
+pub use secrets::{ProxyCredentials, SecretString, Secrets};
+
 #[cfg(test)]
 mod tests;
 
@@ -106,13 +109,17 @@ impl Config {
         let decoder = toml::Deserializer::parse(input).map_err(|e| syntax_error(input, &e))?;
         let config: Self = serde_path_to_error::deserialize(decoder).map_err(|e| {
             let msg = e.inner().message();
-            if msg.starts_with("unknown field") {
+            let path = e.path().to_string();
+            if let Some(field) = msg
+                .strip_prefix("unknown field `")
+                .and_then(|s| s.split('`').next())
+            {
+                let full_path = if path == "." { field } else { &path }.escape_debug();
                 return format!(
-                    "Неизвестный параметр в --config. {}",
+                    "Неизвестный параметр {full_path}. {}",
                     syntax_error(input, e.inner())
                 );
             }
-            let path = e.path().to_string();
             if let Some(field) = msg
                 .strip_prefix("missing field `")
                 .and_then(|s| s.strip_suffix('`'))
@@ -146,7 +153,7 @@ fn syntax_error(input: &str, error: &toml::de::Error) -> String {
 
 impl Config {
     fn validate(&self) -> Result<(), String> {
-        if !valid_url(&self.modem.base_url, false) {
+        if !is_valid_modem_url(&self.modem.base_url) {
             return Err(
                 "modem.base_url требует URL HTTP или HTTPS без реквизитов, запроса и фрагмента"
                     .into(),
@@ -159,7 +166,7 @@ impl Config {
         if self.telegram.chat_id <= 0 {
             return Err("telegram.chat_id должен быть положительным".into());
         }
-        if !valid_url(&self.telegram.socks5_proxy, true) {
+        if !is_valid_socks5_proxy_url(&self.telegram.socks5_proxy) {
             return Err("telegram.socks5_proxy требует socks5h://хост:порт без реквизитов".into());
         }
         if jiff_tzdb::get(&self.formatting.timezone).is_none() {
@@ -179,12 +186,13 @@ impl Config {
         }
         let mut seen = std::collections::HashSet::new();
         for sender in &self.filters.excluded_senders {
-            if sender.trim().is_empty()
+            if sender.is_empty()
+                || sender != sender.trim()
                 || sender.chars().any(char::is_control)
-                || !seen.insert(sender.trim().to_lowercase())
+                || !seen.insert(sender.to_lowercase())
             {
                 return Err(
-                    "filters.excluded_senders содержит пустое имя, управляющий символ или повтор"
+                    "filters.excluded_senders содержит пустое имя, пробелы по краям, управляющий символ или повтор"
                         .into(),
                 );
             }
@@ -209,36 +217,38 @@ impl Config {
     }
 }
 
-fn valid_url(raw: &str, proxy: bool) -> bool {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
+fn parse_endpoint(raw: &str) -> Option<url::Url> {
+    let (_, rest) = raw.split_once("://")?;
+    let authority = rest.split('/').next()?;
     if authority.is_empty()
         || authority.contains('@')
+        || authority.ends_with(':')
         || raw.contains(['?', '#', '\\'])
         || raw.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return false;
+        return None;
     }
-    let Ok(url) = url::Url::parse(raw) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if proxy {
-        scheme == "socks5h"
-            && matches!(&rest[authority.len()..], "" | "/")
-            && url.port().is_some_and(|p| p > 0)
-            && url::Host::parse(host).is_ok()
-    } else {
-        matches!(scheme, "http" | "https") && url.port() != Some(0) && !authority.ends_with(':')
-    }
+    url::Url::parse(raw)
+        .ok()
+        .filter(|url| url.has_host() && url.port() != Some(0))
 }
 
-mod secrets;
-pub use secrets::{SecretString, Secrets};
+fn is_valid_modem_url(raw: &str) -> bool {
+    (raw.starts_with("http://") || raw.starts_with("https://")) && parse_endpoint(raw).is_some()
+}
+
+fn is_valid_socks5_proxy_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("socks5h://") else {
+        return false;
+    };
+    !rest.strip_suffix('/').unwrap_or(rest).contains('/')
+        && parse_endpoint(raw).is_some_and(|url| {
+            url.port().is_some()
+                && url
+                    .host_str()
+                    .is_some_and(|host| url::Host::parse(host).is_ok())
+        })
+}
 
 // Стандартный Deserialize для структур допускает также позиционные массивы.
 fn section<'de, D, T>(decoder: D) -> Result<T, D::Error>
