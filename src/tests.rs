@@ -33,6 +33,21 @@ fn defaults() {
 }
 
 #[test]
+fn logging_includes_only_events_up_to_configured_level() {
+    let levels = ["error", "warn", "info", "debug", "trace"];
+    for (index, level) in levels.iter().enumerate() {
+        let config = Config::parse(&format!("{VALID}\n[logging]\nlevel = '{level}'")).unwrap();
+        let enabled: Vec<_> = levels
+            .iter()
+            .copied()
+            .filter(|event| config.logging.allows(event))
+            .collect();
+        assert_eq!(enabled, levels[..=index]);
+        assert!(!config.logging.allows("unknown"));
+    }
+}
+
+#[test]
 fn required_fields_and_addresses() {
     for (field, values) in [
         (
