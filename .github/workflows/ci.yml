@@ -21,3 +21,89 @@ jobs:
         with:
           tool: cargo-nextest@0.9.154,cargo-machete@0.10.1,cargo-audit@0.23.0,cargo-deny@0.22.3
       - run: make ci
+
+  container:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            mode: нативно
+          - arch: arm64
+            mode: эмуляция QEMU
+    name: linux/${{ matrix.arch }} (${{ matrix.mode }})
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Проверить образ и Compose (${{ matrix.mode }})
+        run: |
+          echo "linux/${{ matrix.arch }} — ${{ matrix.mode }}"
+          scripts/verify-container.sh linux/${{ matrix.arch }}
+      - name: Сохранить проверенный образ
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'fUS1ONd/modem-sms-forwarder'
+        run: docker save -o ${{ matrix.arch }}.tar localhost/modem-sms-forwarder:verify-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'fUS1ONd/modem-sms-forwarder'
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ matrix.arch }}.tar
+          retention-days: 1
+
+  publish:
+    needs: [check, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'fUS1ONd/modem-sms-forwarder'
+    runs-on: ubuntu-latest
+    concurrency: publish-dev
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/fus1ond/modem-sms-forwarder
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Собрать индекс из проверенных образов
+        run: |
+          podman manifest create localhost/forwarder
+          for arch in amd64 arm64; do
+            podman load -i "$arch.tar"
+            podman manifest add localhost/forwarder "containers-storage:localhost/modem-sms-forwarder:verify-$arch"
+          done
+      - name: Опубликовать dev и тег коммита
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag="sha-${GITHUB_SHA:0:7}"
+          for ref in "$tag" dev; do
+            podman manifest push --all --digestfile "$ref.digest" localhost/forwarder "docker://$IMAGE:$ref"
+          done
+          digest=$(cat dev.digest)
+          test "$digest" = "$(cat "$tag.digest")"
+          {
+            printf 'Коммит %s\n\n' "$GITHUB_SHA"
+            printf 'Индекс %s@%s\n\n' "$IMAGE" "$digest"
+            printf 'Теги dev и %s\n\n' "$tag"
+            echo "Запуск прошёл на linux/amd64 (нативно) и linux/arm64 (QEMU)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Проверить публичный доступ к обоим тегам и архитектурам
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir -p "$DOCKER_CONFIG"
+          for tag in dev "sha-${GITHUB_SHA:0:7}"; do
+            docker buildx imagetools inspect "$IMAGE:$tag" --raw > index.json
+            test "sha256:$(sha256sum index.json | cut -d' ' -f1)" = "$(cat dev.digest)"
+            for arch in amd64 arm64; do
+              docker pull --platform "linux/$arch" "$IMAGE:$tag"
+            done
+          done
+          echo "Оба тега и обе платформы доступны без авторизации." >> "$GITHUB_STEP_SUMMARY"

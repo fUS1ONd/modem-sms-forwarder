@@ -26,6 +26,7 @@
 
 ## Ссылки
 
+- [Образ в GHCR и диагностика через Compose](docs/container.md)
 - [Задачи и спецификации](https://github.com/fUS1ONd/modem-sms-forwarder/issues)
 - [Правила работы в репозитории](AGENTS.md)
 - [Лицензия MIT](LICENSE)
