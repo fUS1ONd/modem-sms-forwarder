@@ -172,3 +172,129 @@ fn secrets_cannot_be_passed_on_command_line() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn test_telegram_cli_supports_both_flag_orders_ignores_env_and_redacts_secrets() {
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    let trap_addr = trap.local_addr().unwrap();
+    trap.set_nonblocking(true).unwrap();
+
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = CONFIG
+        .replace("42", "999888777")
+        .replace("proxy.invalid:1080", &format!("127.0.0.1:{closed_port}"));
+    fs::write(dir.path().join("config.toml"), config).unwrap();
+    let secrets_path = dir.path().join("secrets.env");
+    fs::write(&secrets_path, ENV).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secrets_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    for args in [
+        [
+            "test-telegram",
+            "--config",
+            "config.toml",
+            "--secrets-file",
+            "secrets.env",
+        ],
+        [
+            "test-telegram",
+            "--secrets-file",
+            "secrets.env",
+            "--config",
+            "config.toml",
+        ],
+    ] {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(dir.path()).env_clear();
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            let value = if var.eq_ignore_ascii_case("no_proxy") {
+                "*"
+            } else {
+                "http://127.0.0.1:1"
+            };
+            cmd.env(var, value);
+        }
+        cmd.env("HTTPS_PROXY", format!("http://{trap_addr}"));
+        let out = cmd.args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("telegram=error reason=channel_unavailable duration_ms="),
+            "неожиданный stderr: {stderr}"
+        );
+        for leaked in [
+            "MARKER",
+            "999888777",
+            "127.0.0.1",
+            &closed_port.to_string(),
+            "api.telegram.org",
+            "sendMessage",
+        ] {
+            assert!(!stderr.contains(leaked), "утечка '{leaked}' в: {stderr}");
+        }
+    }
+
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "test-telegram не должен использовать прокси из окружения"
+    );
+
+    let bad = Command::new(BIN)
+        .current_dir(dir.path())
+        .env_clear()
+        .args(["test-telegram", "--config", "config.toml"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("test-telegram"));
+}
+
+#[test]
+fn check_modem_does_not_contact_telegram_proxy() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    proxy.set_nonblocking(true).unwrap();
+
+    let modem = TcpListener::bind("127.0.0.1:0").unwrap();
+    let modem_addr = modem.local_addr().unwrap();
+    drop(modem);
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = CONFIG
+        .replace("modem.invalid", &modem_addr.to_string())
+        .replace("proxy.invalid:1080", &proxy_addr.to_string());
+    fs::write(dir.path().join("config.toml"), config).unwrap();
+
+    let out = Command::new(BIN)
+        .current_dir(dir.path())
+        .env_clear()
+        .args(["check-modem", "--config", "config.toml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("modem=error "));
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "check-modem не должен обращаться к SOCKS5-прокси Telegram"
+    );
+}

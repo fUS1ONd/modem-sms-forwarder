@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 pub mod hilink;
 mod secrets;
+pub mod telegram;
+mod tls;
 pub use secrets::{ProxyCredentials, SecretString, Secrets};
 
 #[cfg(test)]
