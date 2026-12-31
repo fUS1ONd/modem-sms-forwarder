@@ -95,7 +95,7 @@ impl<'a> Formatter<'a> {
 #[derive(Default)]
 pub(crate) struct Inbox {
     seen: std::collections::HashSet<Identity>,
-    latest: Option<Identity>,
+    pub latest: Option<Identity>,
     pub initialized: bool,
 }
 

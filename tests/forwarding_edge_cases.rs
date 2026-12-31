@@ -64,6 +64,7 @@ fn tls_fixture(san: &str) -> TlsFixture {
 
 struct CapturedRequest {
     request_line: String,
+    token: Option<String>,
     body: String,
 }
 
@@ -74,11 +75,17 @@ fn read_http_request<S: Read>(stream: S) -> io::Result<(BufReader<S>, CapturedRe
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty"));
     }
     let mut content_length = 0usize;
+    let mut token = None;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("__RequestVerificationToken")
+        {
+            token = Some(value.trim().to_owned());
         }
         if let Some((k, v)) = line.split_once(':')
             && k.eq_ignore_ascii_case("content-length")
@@ -92,6 +99,7 @@ fn read_http_request<S: Read>(stream: S) -> io::Result<(BufReader<S>, CapturedRe
         reader,
         CapturedRequest {
             request_line: request_line.trim().to_owned(),
+            token,
             body: String::from_utf8_lossy(&body).into_owned(),
         },
     ))
@@ -336,7 +344,13 @@ fn modem_count(listener: &TcpListener, total: usize) {
 }
 
 fn modem_list(listener: &TcpListener, expected_count: u32, messages: &[String]) {
+    modem_page(listener, 1, expected_count, messages);
+}
+
+fn modem_page(listener: &TcpListener, page: usize, expected_count: u32, messages: &[String]) {
     let (stream, req) = accept_modem(listener, "list");
+    assert!(req.body.contains(&format!("<PageIndex>{page}</PageIndex>")));
+    assert!(req.body.contains("<BoxType>1</BoxType><SortType>0</SortType><Ascending>0</Ascending><UnreadPreferred>0</UnreadPreferred>"));
     assert_eq!(req.request_line, "POST /api/sms/sms-list HTTP/1.1");
     assert!(
         req.body
@@ -349,7 +363,11 @@ fn modem_list(listener: &TcpListener, expected_count: u32, messages: &[String]) 
         messages.len(),
         messages.concat()
     );
-    respond_modem(stream, 200, &body);
+    if page > 1 {
+        assert_eq!(req.token, Some(format!("MARKER_page{}", page - 1)));
+    }
+    let mut stream = stream;
+    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n__RequestVerificationToken: MARKER_page{page}#unused\r\n\r\n{body}", body.len()).unwrap();
 }
 
 fn sms_xml(index: u32, status: u8, sender: &str, date: &str, content: &str) -> String {
@@ -597,4 +615,222 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
         .unwrap()
         .to_owned();
     assert!(second_text.ends_with("MARKER_second"));
+}
+
+fn sync_fixture() -> (
+    TcpListener,
+    tempfile::TempDir,
+    impl FnOnce() -> Vec<CapturedRequest>,
+) {
+    let tls = tls_fixture("api.telegram.org");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (tg_port, tg_stop, tg_handle) = spawn_https_telegram(tls.server_config, vec![]);
+    let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(tg_port);
+    let dir = setup_workspace(
+        &listener.local_addr().unwrap().to_string(),
+        proxy_port,
+        "UTC",
+        &tls.ca_pem,
+    );
+    (listener, dir, move || {
+        proxy_stop.store(true, Ordering::Release);
+        tg_stop.store(true, Ordering::Release);
+        proxy_handle.join().unwrap();
+        tg_handle.join().unwrap()
+    })
+}
+
+fn scan(listener: &TcpListener, rows: &[String]) {
+    for index in 0..=rows.len() / 50 {
+        modem_page(
+            listener,
+            index + 1,
+            50,
+            &rows[index * 50..rows.len().min(index * 50 + 50)],
+        );
+    }
+}
+
+#[test]
+fn startup_reads_to_the_short_page_and_includes_old_unread_sms() {
+    let (listener, dir, finish) = sync_fixture();
+    for total in [51, 0, 1, 49, 50, 150] {
+        let rows: Vec<_> = (0..total)
+            .rev()
+            .map(|i| sms_xml(i, u8::from(i != 0), "test", "", "private"))
+            .collect();
+        let service = Service::start(dir.path());
+        modem_session(&listener);
+        modem_count(&listener, rows.len());
+        scan(&listener, &rows);
+        if total >= 50 {
+            scan(&listener, &rows);
+        }
+        let sync = service.event("sync");
+        assert_eq!(sync["result"], "ok");
+        assert_eq!(sync["records"], total);
+        assert_eq!(sync["pages"], total / 50 + 1);
+        assert_eq!(sync["queue_depth"], usize::from(total > 0));
+        assert!(sync["duration_ms"].is_number());
+        assert!(!sync.to_string().contains("MARKER"));
+        if total > 0 {
+            assert_eq!(service.event("delivery")["result"], "ok");
+        }
+        service.stop();
+    }
+    assert_eq!(finish().len(), 5);
+}
+
+#[test]
+fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
+    let (listener, dir, finish) = sync_fixture();
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    let rows: Vec<_> = (1..=151)
+        .rev()
+        .map(|i| sms_xml(i, 1, "test", "2026-02-28 11:22:33", &i.to_string()))
+        .collect();
+    modem_count(&listener, 100);
+    scan(&listener, &rows[51..]);
+    scan(&listener, &rows[51..]);
+    assert_eq!(service.event("sync")["queue_depth"], 0);
+    modem_list(&listener, 1, &rows[..1]);
+    modem_count(&listener, 151);
+    for _ in 0..2 {
+        modem_page(&listener, 1, 50, &rows[..50]);
+        modem_page(&listener, 2, 50, &rows[50..100]);
+    }
+    let sync = service.event("sync");
+    assert_eq!(sync["new"], 51);
+    assert_eq!(sync["pages"], 2);
+    // Пока Telegram принимает партию, модем продолжает отвечать на быстрый опрос.
+    let mut remaining = 51;
+    let mut deadline = Instant::now() + TIMEOUT;
+    while remaining > 0 {
+        match service.events.recv_timeout(Duration::from_millis(20)) {
+            Ok(event) => {
+                assert_eq!(event["event"], "delivery");
+                assert_eq!(event["result"], "ok");
+                remaining -= 1;
+                deadline = Instant::now() + TIMEOUT;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(error) => panic!("ожидание доставки: {error}"),
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let (reader, req) = read_http_request(stream).unwrap();
+                assert!(req.body.contains("<ReadCount>1</ReadCount>"));
+                respond_modem(
+                    reader.into_inner(),
+                    200,
+                    &format!(
+                        "<response><Count>1</Count><Messages>{}</Messages></response>",
+                        rows[0]
+                    ),
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("опрос модема: {error}"),
+        }
+    }
+    service.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 51);
+    for (i, request) in requests.iter().enumerate() {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert!(
+            body["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("MARKER_{}", i + 101))
+        );
+    }
+}
+
+#[test]
+fn periodic_sync_finds_a_read_replacement_below_unchanged_head() {
+    let (listener, dir, finish) = sync_fixture();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        fs::read_to_string(&path).unwrap().replace(
+            "full_sync_interval_secs = 300",
+            "full_sync_interval_secs = 1",
+        ),
+    )
+    .unwrap();
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    for (text, depth) in [("before", 0), ("after", 1)] {
+        modem_count(&listener, 2);
+        modem_list(
+            &listener,
+            50,
+            &[
+                sms_xml(2, 1, "test", "", "head"),
+                sms_xml(1, 1, "test", "", text),
+            ],
+        );
+        assert_eq!(service.event("sync")["queue_depth"], depth);
+    }
+    assert_eq!(service.event("delivery")["result"], "ok");
+    service.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].body.contains("MARKER_after"));
+}
+
+#[test]
+fn shifted_pages_truncated_xml_and_session_loss_never_commit_partial_startup() {
+    let (listener, dir, finish) = sync_fixture();
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    let mut rows: Vec<_> = (1..=51)
+        .rev()
+        .map(|i| sms_xml(i, u8::from(i != 51), "test", "", "old"))
+        .collect();
+    let first_page = |rows: &[String]| {
+        modem_count(&listener, rows.len());
+        modem_list(&listener, 50, &rows[..50]);
+    };
+    let failed = |error: &str| {
+        let sync = service.event("sync");
+        assert_eq!(sync["error"], error);
+        assert_eq!(sync["initial"], true);
+        assert_eq!(sync["queue_depth"], 0);
+        assert_eq!(sync["new"], 0);
+    };
+    first_page(&rows);
+    rows.remove(0);
+    rows.push(sms_xml(52, 0, "test", "", "inserted"));
+    modem_page(&listener, 2, 50, &rows[50..]);
+    modem_list(&listener, 50, &rows[..50]);
+    failed("invalid_response");
+
+    for (body, error) in [
+        ("<response><Count>1</Count>", "invalid_xml"),
+        ("<error><code>125003</code></error>", "session"),
+    ] {
+        first_page(&rows);
+        let (stream, req) = accept_modem(&listener, "broken page");
+        assert!(req.body.contains("<PageIndex>2</PageIndex>"));
+        respond_modem(stream, 200, body);
+        failed(error);
+    }
+    modem_session(&listener);
+    modem_count(&listener, rows.len());
+    scan(&listener, &rows);
+    scan(&listener, &rows);
+    let sync = service.event("sync");
+    assert_eq!(sync["queue_depth"], 1);
+    assert_eq!(sync["initial"], true);
+    assert_eq!(service.event("delivery")["result"], "ok");
+    service.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].body.contains("MARKER_inserted"));
 }

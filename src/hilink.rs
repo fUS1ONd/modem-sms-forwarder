@@ -42,6 +42,13 @@ pub(crate) struct Client<'a> {
     token: String,
 }
 
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub pages: usize,
+    pub records: usize,
+}
+
+#[derive(PartialEq)]
 pub(crate) struct Sms {
     pub index: u32,
     pub sender: String,
@@ -163,7 +170,8 @@ impl<'a> Client<'a> {
     }
 
     fn begin_read(&mut self) -> Result<()> {
-        self.retries_left = 2;
+        // В рабочем цикле повторяем весь обход после паузы, чтобы не смешивать сессии.
+        self.retries_left = 0;
         if self.cookie.is_empty() {
             self.session()?;
         }
@@ -172,20 +180,47 @@ impl<'a> Client<'a> {
 
     pub(crate) fn latest(&mut self) -> Result<Option<Sms>> {
         self.begin_read()?;
-        Ok(self.list(1, parse_sms)?.pop())
+        Ok(self.list(1, 1, parse_sms)?.pop())
     }
 
-    pub(crate) fn snapshot(&mut self) -> Result<Vec<Sms>> {
+    pub(crate) fn snapshot(
+        &mut self,
+        scan: &mut Scan,
+        boundary: Option<crate::sms::Identity>,
+    ) -> Result<Vec<Sms>> {
         self.begin_read()?;
         let total = self.request("/api/sms/sms-count", None, |root| {
             number(root, "LocalInbox")
         })?;
-        let page = self.list(50, parse_sms)?;
+        let mut rows = Vec::new();
         let mut indices = std::collections::HashSet::new();
-        if page.len() != total as usize || page.iter().any(|sms| !indices.insert(sms.index)) {
-            return Err(Error::InvalidResponse);
+        const SIZE: usize = 50;
+        loop {
+            let page = self.list(scan.pages + 1, SIZE as u32, parse_sms)?;
+            scan.pages += 1;
+            scan.records += page.len();
+            if page.len() != SIZE.min(total as usize - rows.len())
+                || page.iter().any(|sms| !indices.insert(sms.index))
+            {
+                return Err(Error::InvalidResponse);
+            }
+            let end = page.len() < SIZE
+                || boundary.is_some_and(|id| page.iter().any(|sms| sms.identity() == id));
+            rows.extend(page);
+            if end {
+                break;
+            }
         }
-        Ok(page)
+        // Сдвиг может сохранить и общий счётчик, и уникальность индексов.
+        if scan.pages > 1 {
+            for i in 0..scan.pages {
+                let check = self.list(i + 1, SIZE as u32, parse_sms)?;
+                if check != rows[i * SIZE..rows.len().min((i + 1) * SIZE)] {
+                    return Err(Error::InvalidResponse);
+                }
+            }
+        }
+        Ok(rows)
     }
 
     fn request<T>(
@@ -202,6 +237,11 @@ impl<'a> Client<'a> {
                     if path != SESSION {
                         self.session()?;
                     }
+                }
+                Err(Error::Session) => {
+                    self.cookie.clear();
+                    self.token.clear();
+                    return Err(Error::Session);
                 }
                 result => return result,
             }
@@ -289,9 +329,14 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn list<T>(&mut self, limit: u32, parse: impl Fn(Node<'_, '_>) -> Result<T>) -> Result<Vec<T>> {
+    fn list<T>(
+        &mut self,
+        page: usize,
+        limit: u32,
+        parse: impl Fn(Node<'_, '_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let xml = format!(
-            "<request><PageIndex>1</PageIndex><ReadCount>{limit}</ReadCount><BoxType>1</BoxType><SortType>0</SortType><Ascending>0</Ascending><UnreadPreferred>0</UnreadPreferred></request>"
+            "<request><PageIndex>{page}</PageIndex><ReadCount>{limit}</ReadCount><BoxType>1</BoxType><SortType>0</SortType><Ascending>0</Ascending><UnreadPreferred>0</UnreadPreferred></request>"
         );
         self.request("/api/sms/sms-list", Some(&xml), |root| {
             parse_page(root, limit, &parse)
@@ -343,8 +388,8 @@ fn diagnose(
                 optional(root, "SimMax"),
             ])
         })?;
-    let latest = client.list(1, |_| Ok(()))?.len();
-    let page = client.list(50, |_| Ok(()))?.len();
+    let latest = client.list(1, 1, |_| Ok(()))?.len();
+    let page = client.list(1, 50, |_| Ok(()))?.len();
     let (sim_status, service_status) = client
         .request(STATUS, None, |root| {
             Ok((optional(root, "SimStatus"), optional(root, "ServiceStatus")))

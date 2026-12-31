@@ -54,12 +54,22 @@ pub fn tasks(config: Config, secrets: Secrets) -> (impl FnOnce(), impl FnOnce())
     )
 }
 
+impl crate::Polling {
+    fn full_deadline(&self, start: Instant) -> Instant {
+        start + Duration::from_secs(self.full_sync_interval_secs.into())
+    }
+
+    fn next_poll(&self, start: Instant, full: Instant) -> Instant {
+        full.min(start + Duration::from_secs(self.fast_interval_secs.into()))
+    }
+}
+
 fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration)) {
     let config = &shared.config;
     let Some(format) = Formatter::new(config) else {
         return;
     };
-    let interval = Duration::from_secs(config.polling.fast_interval_secs.into());
+    let mut full_deadline = Instant::now();
     let mut session_sleep = &sleep;
     let mut modem = hilink::Client::new(
         &config.modem.base_url,
@@ -72,10 +82,12 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
     let mut last_error = None;
     loop {
         let start = Instant::now();
+        let mut scan = hilink::Scan::default();
         let initial = !inbox.initialized;
-        let result = if initial || failures > 0 {
+        let full = initial || failures > 0 || start >= full_deadline;
+        let result = if full {
             modem
-                .snapshot()
+                .snapshot(&mut scan, None)
                 .map(|page| Some((page, Timestamp::now(), Instant::now())))
         } else {
             modem.latest().and_then(|latest| {
@@ -84,12 +96,17 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
                 }
                 let now = Timestamp::now();
                 let detected = Instant::now();
-                modem.snapshot().map(|page| Some((page, now, detected)))
+                modem
+                    .snapshot(&mut scan, inbox.latest)
+                    .map(|page| Some((page, now, detected)))
             })
         };
         let duration = start.elapsed().as_millis();
         match result {
             Ok(Some((page, now, detected))) => {
+                if full {
+                    full_deadline = config.polling.full_deadline(start);
+                }
                 let records = page.len();
                 let batch = inbox.accept(page, &config.filters, &format, now, detected);
                 shared
@@ -99,7 +116,7 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
                     "info",
                     json!({
                         "event": "sync", "initial": initial, "duration_ms": duration,
-                        "result": "ok", "pages": 1, "records": records, "new": batch.new,
+                        "result": "ok", "pages": scan.pages, "records": records, "new": batch.new,
                         "excluded": batch.excluded, "failures": failures
                     }),
                 );
@@ -123,7 +140,7 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
                         json!({
                             "event": "sync", "initial": initial, "duration_ms": duration,
                             "result": "error", "error": error.code(), "failures": failures,
-                            "pages": 0, "records": 0, "new": 0, "excluded": 0
+                            "pages": scan.pages, "records": scan.records, "new": 0, "excluded": 0
                         }),
                     );
                 }
@@ -131,9 +148,12 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
             }
         }
         sleep(if failures > 0 {
-            interval
+            Duration::from_secs(config.polling.fast_interval_secs.into())
         } else {
-            interval.saturating_sub(start.elapsed())
+            config
+                .polling
+                .next_poll(start, full_deadline)
+                .saturating_duration_since(Instant::now())
         });
     }
 }
@@ -205,6 +225,21 @@ fn deliver(
 mod tests {
     use super::*;
     use crate::hilink::Sms;
+
+    #[test]
+    fn fast_poll_does_not_postpone_full_sync() {
+        let mut polling = crate::Polling::default();
+        let start = Instant::now();
+        let deadline = polling.full_deadline(start);
+        assert_eq!(deadline - start, Duration::from_secs(300));
+        polling.fast_interval_secs = 7;
+        let mut now = start;
+        for _ in 0..42 {
+            now = polling.next_poll(now, deadline);
+        }
+        assert_eq!(now - start, Duration::from_secs(294));
+        assert_eq!(polling.next_poll(now, deadline), deadline);
+    }
 
     #[test]
     fn retries_hold_the_head_and_obey_rate_limit_while_queue_grows() {
