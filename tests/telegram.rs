@@ -688,6 +688,27 @@ fn classifies_telegram_http_and_post_send_errors() {
         (
             ServerBehavior::Respond {
                 status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE IS TOO LONG"}"#,
+            },
+            DeliveryError::RequestRejected,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: PEER_ID_INVALID"}"#,
+            },
+            DeliveryError::ChannelUnavailable,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400}"#,
+            },
+            DeliveryError::ResponseLost,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
                 body: r#"{"ok":false,"error_code":400,"description":"Bad Request: MARKER_message_text_invalid"}"#,
             },
             DeliveryError::RequestRejected,
@@ -767,7 +788,7 @@ fn classifies_telegram_http_and_post_send_errors() {
         (
             ServerBehavior::Respond {
                 status: 200,
-                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: invalid"}"#,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
             },
             DeliveryError::RequestRejected,
         ),

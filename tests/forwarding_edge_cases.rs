@@ -256,7 +256,9 @@ impl Service {
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 let line = line.unwrap();
-                assert!(!line.contains("MARKER_"), "утечка маркера в логе: {line}");
+                assert!(!line.contains("MARKER_"));
+                assert!(!line.contains(&TEST_CHAT_ID.to_string()));
+                assert!(!line.contains("://"));
                 tx.send(serde_json::from_str(&line).unwrap()).unwrap();
             }
         });
@@ -577,7 +579,7 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
         vec![
             (
                 400,
-                r#"{"ok":false,"error_code":400,"description":"Bad Request: MARKER_bad_sms"}"#,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long MARKER_bad_sms"}"#,
             ),
             (200, r#"{"ok":true}"#),
         ],
@@ -610,6 +612,11 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
     assert_eq!(rejected["error"], "request_rejected");
     assert_eq!(rejected["queue_depth"], 1);
 
+    let warning = service.event("delivery");
+    assert_eq!(warning["type"], "rejection_warning");
+    assert_eq!(warning["result"], "ok");
+    assert_eq!(warning["queue_depth"], 1);
+
     let delivered = service.event("delivery");
     assert_eq!(delivered["result"], "ok");
     assert_eq!(delivered["queue_depth"], 0);
@@ -619,8 +626,12 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
     tg_stop.store(true, Ordering::Release);
     proxy_handle.join().unwrap();
     let reqs = tg_handle.join().unwrap();
-    assert_eq!(reqs.len(), 2);
-    let second_text = serde_json::from_str::<Value>(&reqs[1].body).unwrap()["text"]
+    assert_eq!(reqs.len(), 3);
+    let warning = serde_json::from_str::<Value>(&reqs[1].body).unwrap();
+    let text = warning["text"].as_str().unwrap();
+    assert!(text.contains("отклон") && text.contains("МСК"));
+    assert!(!text.contains("MARKER_"));
+    let second_text = serde_json::from_str::<Value>(&reqs[2].body).unwrap()["text"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -632,10 +643,20 @@ fn sync_fixture() -> (
     tempfile::TempDir,
     impl FnOnce() -> Vec<CapturedRequest>,
 ) {
+    scripted_fixture(vec![])
+}
+
+fn scripted_fixture(
+    responses: Vec<(u16, &'static str)>,
+) -> (
+    TcpListener,
+    tempfile::TempDir,
+    impl FnOnce() -> Vec<CapturedRequest>,
+) {
     let tls = tls_fixture("api.telegram.org");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let (tg_port, tg_stop, tg_handle) = spawn_https_telegram(tls.server_config, vec![]);
+    let (tg_port, tg_stop, tg_handle) = spawn_https_telegram(tls.server_config, responses);
     let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(tg_port);
     let dir = setup_workspace(
         &listener.local_addr().unwrap().to_string(),
@@ -649,6 +670,192 @@ fn sync_fixture() -> (
         proxy_handle.join().unwrap();
         tg_handle.join().unwrap()
     })
+}
+
+#[test]
+fn broken_proxy_is_not_probed_until_the_first_sms() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = setup_workspace(
+        &listener.local_addr().unwrap().to_string(),
+        proxy.local_addr().unwrap().port(),
+        "UTC",
+        &tls_fixture("api.telegram.org").ca_pem,
+    );
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    modem_count(&listener, 0);
+    modem_list(&listener, 50, &[]);
+    assert_eq!(service.event("sync")["queue_depth"], 0);
+    modem_list(&listener, 1, &[]);
+    let row = [sms_xml(1, 0, "a", "", "first")];
+    modem_list(&listener, 1, &row);
+    modem_count(&listener, 1);
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    modem_list(&listener, 50, &row);
+    assert_eq!(service.event("sync")["queue_depth"], 1);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match proxy.accept() {
+            Ok((stream, _)) => {
+                drop(stream);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("нет подключения к прокси: {e}"),
+        }
+    }
+    let failure = service.event("delivery");
+    assert_eq!(failure["error"], "channel_unavailable");
+    assert_eq!(failure["attempt"], 1);
+    assert_eq!(failure["duration_ms"], 0);
+    assert_eq!(failure["queue_depth"], 1);
+    service.stop();
+}
+
+#[test]
+fn rate_limited_warning_delays_the_next_sms_without_repeating() {
+    let (listener, dir, finish) = scripted_fixture(vec![
+        (
+            400,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
+        ),
+        (
+            429,
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":2}}"#,
+        ),
+    ]);
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    let rows = [
+        sms_xml(2, 0, "a", "", "second"),
+        sms_xml(1, 0, "a", "", "first"),
+    ];
+    modem_count(&listener, 2);
+    modem_list(&listener, 50, &rows);
+    assert_eq!(service.event("sync")["queue_depth"], 2);
+    assert_eq!(service.event("delivery")["result"], "rejected");
+    let warning = service.event("delivery");
+    assert_eq!(warning["type"], "rejection_warning");
+    assert_eq!(warning["error"], "rate_limited");
+    assert_eq!(warning["retry_delay_ms"], 2000);
+    let sent = service.event("delivery");
+    assert_eq!(sent["type"], "sms");
+    assert_eq!(sent["result"], "ok");
+    assert!(sent["delivery_latency_ms"].as_u64().unwrap() >= 2000);
+    service.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].body.contains("MARKER_second"));
+}
+
+#[test]
+fn restart_during_rate_limit_forgets_pending_read_and_removed_sms() {
+    let (listener, dir, finish) = scripted_fixture(vec![(
+        429,
+        r#"{"ok":false,"error_code":429,"parameters":{"retry_after":90}}"#,
+    )]);
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    let unread = sms_xml(3, 0, "a", "", "available");
+    modem_count(&listener, 3);
+    modem_list(
+        &listener,
+        50,
+        &[
+            unread.clone(),
+            sms_xml(2, 0, "a", "", "opened"),
+            sms_xml(1, 0, "a", "", "removed"),
+        ],
+    );
+    assert_eq!(service.event("sync")["queue_depth"], 3);
+    let failure = service.event("delivery");
+    assert_eq!(failure["error"], "rate_limited");
+    assert_eq!(failure["retry_delay_ms"], 90000);
+    assert_eq!(failure["queue_depth"], 3);
+    service.stop();
+
+    let restarted = Service::start(dir.path());
+    modem_session(&listener);
+    modem_count(&listener, 2);
+    modem_list(&listener, 50, &[unread, sms_xml(2, 1, "a", "", "opened")]);
+    assert_eq!(restarted.event("sync")["queue_depth"], 1);
+    let sent = restarted.event("delivery");
+    assert_eq!(sent["attempt"], 1);
+    assert_eq!(sent["queue_depth"], 0);
+    restarted.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].body.contains("MARKER_removed"));
+    assert!(requests[1].body.contains("MARKER_available"));
+}
+
+#[test]
+fn retry_and_summary_use_the_proxy_without_reordering_sms() {
+    for success in [true, false] {
+        let summary_reply = if success {
+            (200, r#"{"ok":true}"#)
+        } else {
+            (
+                403,
+                r#"{"ok":false,"error_code":403,"description":"MARKER_blocked"}"#,
+            )
+        };
+        let (listener, dir, finish) = scripted_fixture(vec![
+            (502, "MARKER_unavailable"),
+            (200, r#"{"ok":true}"#),
+            summary_reply,
+        ]);
+        let service = Service::start(dir.path());
+        modem_session(&listener);
+        let rows = [
+            sms_xml(2, 0, "a", "", "second"),
+            sms_xml(1, 0, "a", "", "first"),
+        ];
+        modem_count(&listener, 2);
+        modem_list(&listener, 50, &rows);
+        assert_eq!(service.event("sync")["queue_depth"], 2);
+        let failure = service.event("delivery");
+        assert_eq!(failure["attempt"], 1);
+        assert_eq!(failure["queue_depth"], 2);
+        assert_eq!(failure["error"], "channel_unavailable");
+        assert_eq!(failure["retry_delay_ms"], 1000);
+        assert_eq!(failure["duration_ms"], 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+
+        modem_list(&listener, 1, &rows[..1]);
+        let confirmed = service.event("delivery");
+        assert_eq!(confirmed["attempt"], 2);
+        assert_eq!(confirmed["queue_depth"], 1);
+        assert!(confirmed["delivery_latency_ms"].as_u64().unwrap() >= 1000);
+        let recovery = service.event("recovery");
+        if success {
+            assert_eq!(recovery["result"], "ok");
+        } else {
+            assert_eq!(recovery["result"], "error");
+            assert_eq!(recovery["error"], "channel_unavailable");
+        }
+        assert_eq!(recovery["queue_depth"], 1);
+        let duration = recovery["duration_ms"].as_u64().unwrap();
+        assert!(duration >= 1000);
+        assert_eq!(service.event("delivery")["queue_depth"], 0);
+        service.stop();
+        let requests = finish();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].body, requests[1].body);
+        assert!(requests[0].body.contains("MARKER_first"));
+        let summary = &requests[2].body;
+        assert!(summary.contains("UTC") && summary.contains(&format!("{} с.", duration / 1000)));
+        assert!(!summary.contains("MARKER_"));
+        assert!(requests[3].body.contains("MARKER_second"));
+    }
 }
 
 fn scan(listener: &TcpListener, rows: &[String]) {

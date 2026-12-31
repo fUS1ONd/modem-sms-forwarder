@@ -55,6 +55,11 @@ impl<'a> Formatter<'a> {
         })
     }
 
+    pub fn time(&self, timestamp: Timestamp) -> String {
+        let local = timestamp.to_zoned(self.zone.clone());
+        format!("{} {}", local.strftime("%d.%m.%Y %H:%M:%S"), self.label)
+    }
+
     fn received(&self, date: &str, now: Timestamp) -> Option<Timestamp> {
         // Без смещения часы модема считаем местными. При переводе часов время может быть неоднозначным.
         let date = date.trim();
@@ -74,14 +79,10 @@ impl<'a> Formatter<'a> {
         } else {
             "обнаружено "
         };
-        let time = received.unwrap_or(now).to_zoned(self.zone.clone());
+        let time = self.time(received.unwrap_or(now));
         let text = format!(
-            "{} · SIM {}\n{prefix}{} {}\n\n{}",
-            sms.sender,
-            self.suffix,
-            time.strftime("%d.%m.%Y %H:%M:%S"),
-            self.label,
-            sms.content
+            "{} · SIM {}\n{prefix}{time}\n\n{}",
+            sms.sender, self.suffix, sms.content
         );
         Notification {
             sender: sms.sender,

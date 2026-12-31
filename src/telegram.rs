@@ -207,18 +207,16 @@ fn is_valid_api_base(raw: &str) -> bool {
             .is_some_and(|u| u.has_host() && u.query().is_none() && u.fragment().is_none())
 }
 
-fn is_channel_unavailable_description(description: &str) -> bool {
+fn is_message_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     [
-        "chat not found",
-        "bot was blocked",
-        "user is deactivated",
-        "bot can't initiate conversation",
-        "bot was kicked",
-        "chat_write_forbidden",
-        "have no rights to send",
-        "not enough rights",
-        "group chat was upgraded",
+        "message is too long",
+        "message_too_long",
+        "message text is empty",
+        "message must be non-empty",
+        "message_text_invalid",
+        "can't parse entities",
+        "text must be encoded in utf-8",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -233,15 +231,14 @@ fn classify_error_payload(code: u16, parsed: Option<&TelegramResponse>) -> Deliv
         },
         401 | 403 | 404 | 500..=599 => DeliveryError::ChannelUnavailable,
         400 => match parsed {
-            Some(resp) if !resp.ok => {
-                if resp
-                    .description
-                    .as_deref()
-                    .is_some_and(is_channel_unavailable_description)
-                {
-                    DeliveryError::ChannelUnavailable
-                } else {
-                    DeliveryError::RequestRejected
+            // Неизвестный отказ может относиться ко всему чату.
+            Some(resp) if !resp.ok && resp.error_code == Some(400) => {
+                match resp.description.as_deref() {
+                    Some(description) if is_message_rejection(description) => {
+                        DeliveryError::RequestRejected
+                    }
+                    Some(_) => DeliveryError::ChannelUnavailable,
+                    None => DeliveryError::ResponseLost,
                 }
             }
             _ => DeliveryError::ResponseLost,
