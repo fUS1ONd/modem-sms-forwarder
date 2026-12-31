@@ -107,6 +107,10 @@ pub(crate) struct Batch {
 }
 
 impl Inbox {
+    pub fn latest(&self) -> Option<Identity> {
+        self.latest
+    }
+
     pub fn changed(&self, latest: Option<&Sms>) -> bool {
         latest.map(Sms::identity) != self.latest
     }
