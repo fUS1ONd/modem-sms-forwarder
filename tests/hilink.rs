@@ -1,9 +1,11 @@
+use modem_sms_forwarder::hilink::check_with;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     process::Command,
     thread,
+    time::Duration,
 };
 
 const SESSION: &str =
@@ -99,7 +101,9 @@ fn cli(url: &str) -> (bool, String) {
 
 #[test]
 fn empty_inbox_direct_without_secrets_or_mutations() {
-    let ((ok, text), req) = simulate(&[SESSION, COUNTS, EMPTY, EMPTY, STATUS], cli);
+    let ((ok, text), req) = simulate(&[SESSION, COUNTS, EMPTY, EMPTY, STATUS], |url| {
+        cli(&format!("{url}/"))
+    });
     assert!(ok, "{text}");
     assert!(text.contains(
         "local_inbox=0 local_unread=0 local_max=100 sim_inbox=2 sim_unread=1 sim_max=20"
@@ -161,6 +165,7 @@ fn populated_pages_and_optional_fields() {
     };
     for status in [
         "404 Not Found\nMARK_raw",
+        "501 Not Implemented\nMARK_raw",
         "<response><SimStatus/><ServiceStatus>MARK_private</ServiceStatus></response>",
         "<error><code>100002</code></error>",
     ] {
@@ -193,9 +198,6 @@ fn invalid_responses_never_mean_empty() {
         assert_eq!(requests.len(), 3);
     }
 }
-
-use modem_sms_forwarder::hilink::check_with;
-use std::time::Duration;
 
 #[test]
 fn refreshes_expired_session_and_limits_retries() {
@@ -259,4 +261,26 @@ fn http_failure_overrides_valid_xml() {
     let ((ok, text), requests) = simulate(&[SESSION, COUNTS, &failed, EMPTY, STATUS], cli);
     assert!(!ok && text.contains("reason=http"));
     assert_eq!(requests.len(), 3);
+}
+
+#[test]
+fn unsupported_sms_count_is_a_modem_error() {
+    let ((ok, text), _) = simulate(
+        &[
+            SESSION,
+            "<error><code>100002</code></error>",
+            EMPTY,
+            EMPTY,
+            STATUS,
+        ],
+        cli,
+    );
+    assert!(!ok && text.contains("reason=hilink "));
+}
+
+#[test]
+fn matching_message_count_cannot_exceed_requested_limit() {
+    let two = "<response><Count>2</Count><Messages><Message/><Message/></Messages></response>";
+    let ((ok, text), _) = simulate(&[SESSION, COUNTS, two, EMPTY, STATUS], cli);
+    assert!(!ok && text.contains("reason=invalid_response "));
 }

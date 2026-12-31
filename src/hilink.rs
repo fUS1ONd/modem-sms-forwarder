@@ -10,7 +10,31 @@ use ureq::{
 const TOKEN: &str = "__RequestVerificationToken";
 const SESSION: &str = "/api/webserver/SesTokInfo";
 const STATUS: &str = "/api/monitoring/status";
-type Result<T> = std::result::Result<T, &'static str>;
+#[derive(Clone, Copy)]
+enum Error {
+    Timeout,
+    Http,
+    InvalidXml,
+    InvalidResponse,
+    Session,
+    Hilink,
+    Unsupported,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Http => "http",
+            Self::InvalidXml => "invalid_xml",
+            Self::InvalidResponse => "invalid_response",
+            Self::Session => "session",
+            Self::Hilink | Self::Unsupported => "hilink",
+        }
+    }
+}
 
 struct Client<'a> {
     agent: Agent,
@@ -27,11 +51,13 @@ fn field<'a>(root: Node<'a, '_>, name: &str) -> Result<&'a str> {
         .and_then(|n| n.text())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("invalid_response")
+        .ok_or(Error::InvalidResponse)
 }
 
 fn number(root: Node<'_, '_>, name: &str) -> Result<u32> {
-    field(root, name)?.parse().map_err(|_| "invalid_response")
+    field(root, name)?
+        .parse()
+        .map_err(|_| Error::InvalidResponse)
 }
 
 fn optional(root: Node<'_, '_>, name: &str) -> String {
@@ -47,7 +73,7 @@ impl Client<'_> {
     ) -> Result<T> {
         loop {
             match self.once(path, body, &parse) {
-                Err("session") if self.retries_left > 0 => {
+                Err(Error::Session) if self.retries_left > 0 => {
                     self.retries_left -= 1;
                     (self.sleep)(Duration::from_secs(1));
                     if path != SESSION {
@@ -85,17 +111,18 @@ impl Client<'_> {
         .map_err(http_error)?;
         let status = response.status();
         if path == STATUS && matches!(status.as_u16(), 404 | 501) {
-            return Err("unsupported");
+            return Err(Error::Unsupported);
         }
+        // Только POST меняет токен сессии. После # прошивка передаёт служебный хвост.
         if body.is_some()
             && let Some(token) = response.headers().get(TOKEN).and_then(|h| h.to_str().ok())
-        {
-            self.token = token
+            && let Some(prefix) = token
                 .split('#')
                 .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            self.token = prefix.to_owned();
         }
         let bytes = response
             .body_mut()
@@ -104,25 +131,27 @@ impl Client<'_> {
             .read_to_vec()
             .map_err(http_error)?;
         let malformed = if status.is_success() {
-            "invalid_xml"
+            Error::InvalidXml
         } else {
-            "http"
+            Error::Http
         };
         let xml = std::str::from_utf8(&bytes).map_err(|_| malformed)?;
         let doc = Document::parse(xml).map_err(|_| malformed)?;
         let root = doc.root_element();
         if root.has_tag_name("error") {
             return Err(match field(root, "code")? {
-                "125002" | "125003" => "session",
-                "100002" if path == STATUS => "unsupported",
-                _ => "hilink",
+                // При отказе токена или сессии нужно заново получить оба значения.
+                "125002" | "125003" => Error::Session,
+                // Прошивка может не поддерживать мониторинг, но SMS API обязателен.
+                "100002" if path == STATUS => Error::Unsupported,
+                _ => Error::Hilink,
             });
         }
         if !status.is_success() {
-            return Err("http");
+            return Err(Error::Http);
         }
         if !root.has_tag_name("response") {
-            return Err("invalid_response");
+            return Err(Error::InvalidResponse);
         }
         parse(root)
     }
@@ -146,7 +175,7 @@ impl Client<'_> {
             let messages = root
                 .children()
                 .find(|n| n.has_tag_name("Messages"))
-                .ok_or("invalid_response")?;
+                .ok_or(Error::InvalidResponse)?;
             if count > limit
                 || messages
                     .children()
@@ -154,21 +183,21 @@ impl Client<'_> {
                     .count()
                     != count as usize
             {
-                return Err("invalid_response");
+                return Err(Error::InvalidResponse);
             }
             Ok(count)
         })
     }
 }
 
-fn http_error(error: ureq::Error) -> &'static str {
+fn http_error(error: ureq::Error) -> Error {
     match error {
-        ureq::Error::Timeout(_) => "timeout",
-        _ => "http",
+        ureq::Error::Timeout(_) => Error::Timeout,
+        _ => Error::Http,
     }
 }
 
-pub fn check(base: &str) -> Result<String> {
+pub fn check(base: &str) -> std::result::Result<String, &'static str> {
     check_with(
         base,
         Duration::from_secs(2),
@@ -178,6 +207,15 @@ pub fn check(base: &str) -> Result<String> {
 }
 
 pub fn check_with(
+    base: &str,
+    connect: Duration,
+    request: Duration,
+    sleep: impl FnMut(Duration),
+) -> std::result::Result<String, &'static str> {
+    diagnose(base, connect, request, sleep).map_err(Error::code)
+}
+
+fn diagnose(
     base: &str,
     connect: Duration,
     request: Duration,
@@ -224,7 +262,7 @@ pub fn check_with(
             Ok((optional(root, "SimStatus"), optional(root, "ServiceStatus")))
         })
         .or_else(|e| match e {
-            "unsupported" => Ok(("unknown".to_owned(), "unknown".to_owned())),
+            Error::Unsupported => Ok(("unknown".to_owned(), "unknown".to_owned())),
             _ => Err(e),
         })?;
     Ok(format!(
