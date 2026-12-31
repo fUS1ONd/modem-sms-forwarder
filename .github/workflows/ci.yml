@@ -48,7 +48,7 @@ jobs:
           scripts/verify-container.sh linux/${{ matrix.arch }}
       - name: Проверить граничные случаи контейнера и CI
         run: |
-          python3 -c 'import yaml' || python3 -m pip install PyYAML
+          python3 -c 'import yaml' 2>/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml)
           scripts/verify-container-edge-cases.sh linux/${{ matrix.arch }}
       - name: Сохранить проверенный образ
         if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && github.repository == 'fUS1ONd/modem-sms-forwarder'
