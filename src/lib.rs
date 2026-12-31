@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod hilink;
 mod secrets;
 pub use secrets::{ProxyCredentials, SecretString, Secrets};
 
