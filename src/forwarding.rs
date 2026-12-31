@@ -26,7 +26,9 @@ impl Shared {
     fn log(&self, level: &str, mut event: Value) {
         if self.config.logging.allows(level) {
             event["level"] = level.into();
-            event["queue_depth"] = self.depth.load(Ordering::Relaxed).into();
+            if event["queue_depth"].is_null() {
+                event["queue_depth"] = self.depth.load(Ordering::Relaxed).into();
+            }
             eprintln!("{event}");
         }
     }
@@ -61,7 +63,13 @@ pub fn tasks(config: Config, secrets: Secrets) -> (impl FnOnce(), impl FnOnce())
             let Ok(mut client) = telegram::Client::new(&shared.config.telegram, &secrets) else {
                 return;
             };
-            deliver(&shared, rx, |text| client.send(text), thread::sleep)
+            deliver(
+                &shared,
+                rx,
+                |text| client.send(text),
+                Instant::now,
+                thread::sleep,
+            )
         },
     )
 }
@@ -172,23 +180,58 @@ fn poll(
     }
 }
 
+fn notice(
+    shared: &Shared,
+    send: &mut impl FnMut(&str) -> Result<(), DeliveryError>,
+    sleep: &mut impl FnMut(Duration),
+    text: &str,
+    mut event: Value,
+) {
+    // Служебная отправка не открывает новый инцидент, но лимит действует и для следующей SMS.
+    let result = send(text);
+    event["attempt"] = 1.into();
+    event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
+    if let Err(error) = result {
+        event["error"] = error.code().into();
+    }
+    let delay = match result {
+        Err(DeliveryError::RateLimited { retry_after }) => retry_after.unwrap_or(1).max(1),
+        _ => 0,
+    };
+    if delay > 0 {
+        event["retry_delay_ms"] = delay.saturating_mul(1000).into();
+    }
+    shared.log(if result.is_ok() { "info" } else { "warn" }, event);
+    if delay > 0 {
+        sleep(Duration::from_secs(delay));
+    }
+}
+
 fn deliver(
     shared: &Shared,
     rx: mpsc::Receiver<Notification>,
     mut send: impl FnMut(&str) -> Result<(), DeliveryError>,
+    clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) {
+    let Some(format) = Formatter::new(&shared.config) else {
+        return;
+    };
+    let mut rejected = Vec::new();
+    let mut outage = None;
     for item in rx {
         if shared.config.filters.excludes(&item.sender) {
             shared.depth.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
         let mut attempt = 0u32;
+        let mut last_failure = None;
         loop {
             attempt = attempt.saturating_add(1);
             match send(&item.text) {
                 Ok(()) => {
-                    let latency = item.detected.elapsed();
+                    let confirmed = clock();
+                    let latency = confirmed.duration_since(item.detected);
                     drop(item);
                     shared.depth.fetch_sub(1, Ordering::Relaxed);
                     shared.log(
@@ -198,6 +241,25 @@ fn deliver(
                             "attempt": attempt, "delivery_latency_ms": latency.as_millis()
                         }),
                     );
+                    if let Some(start) = outage.take() {
+                        let duration = confirmed.duration_since(start);
+                        let summary = format!(
+                            "Доставка SMS восстановлена. {}\nДлительность сбоя: {} с.",
+                            format.time(Timestamp::now()),
+                            duration.as_secs()
+                        );
+                        notice(
+                            shared,
+                            &mut send,
+                            &mut sleep,
+                            &summary,
+                            json!({
+                                "event":"recovery", "type":"delivery_summary",
+                                "duration_ms":duration.as_millis(),
+                                "queue_depth":shared.depth.load(Ordering::Relaxed)
+                            }),
+                        );
+                    }
                     break;
                 }
                 Err(DeliveryError::RequestRejected) => {
@@ -209,10 +271,25 @@ fn deliver(
                             "attempt": attempt, "error": DeliveryError::RequestRejected.code()
                         }),
                     );
-                    drop(item);
+                    rejected.push(item);
+                    let warning = format!(
+                        "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
+                        format.time(Timestamp::now())
+                    );
+                    notice(
+                        shared,
+                        &mut send,
+                        &mut sleep,
+                        &warning,
+                        json!({
+                            "event":"delivery", "type":"rejection_warning"
+                        }),
+                    );
                     break;
                 }
                 Err(error) => {
+                    let failed = clock();
+                    let start = *outage.get_or_insert(failed);
                     let backoff = (1u64 << (attempt - 1).min(6)).min(60);
                     let delay = match error {
                         DeliveryError::RateLimited {
@@ -220,14 +297,18 @@ fn deliver(
                         } => backoff.max(seconds),
                         _ => backoff,
                     };
-                    shared.log(
-                        "warn",
-                        json!({
-                            "event": "delivery", "type": "sms", "result": "error",
-                            "attempt": attempt, "error": error.code(),
-                            "retry_delay_ms": delay.saturating_mul(1000)
-                        }),
-                    );
+                    if last_failure != Some((error, delay)) || attempt.is_power_of_two() {
+                        shared.log(
+                            "warn",
+                            json!({
+                                "event": "delivery", "type": "sms", "result": "error",
+                                "attempt": attempt, "error": error.code(),
+                                "duration_ms":failed.duration_since(start).as_millis(),
+                                "retry_delay_ms": delay.saturating_mul(1000)
+                            }),
+                        );
+                    }
+                    last_failure = Some((error, delay));
                     sleep(Duration::from_secs(delay));
                 }
             }
@@ -290,6 +371,7 @@ mod tests {
         let mut tx = Some(tx);
         let mut attempts = Vec::new();
         let mut waits = Vec::new();
+        let clock = std::cell::Cell::new(Instant::now());
         deliver(
             &shared,
             rx,
@@ -302,10 +384,13 @@ mod tests {
                         retry_after: Some(90),
                     }),
                     4..=8 => Err(DeliveryError::ChannelUnavailable),
+                    10 => Err(DeliveryError::ResponseLost),
                     _ => Ok(()),
                 }
             },
+            || clock.get(),
             |delay| {
+                clock.set(clock.get() + delay);
                 waits.push(delay.as_secs());
                 if let Some(tx) = tx.take() {
                     shared.depth.fetch_add(2, Ordering::Relaxed);
@@ -316,7 +401,8 @@ mod tests {
             },
         );
         assert_eq!(attempts[..9], ["first"; 9]);
-        assert_eq!(attempts[9..], ["second"]);
+        assert!(attempts[9].contains("269 с"));
+        assert_eq!(attempts[10..], ["second"]);
         assert_eq!(waits, [1, 2, 90, 8, 16, 32, 60, 60]);
         assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
     }
@@ -388,6 +474,64 @@ mod poll_tests {
             assert_eq!(observed, (Duration::from_secs(60), *depth));
         }
         result
+    }
+
+    #[test]
+    fn lost_response_preserves_read_and_removed_sms_only_until_restart() {
+        let initial = page(&[sms(1, 0)]);
+        let latest = page(&[sms(3, 0)]);
+        let changed = page(&[sms(3, 0), sms(2, 1)]);
+        let (pending, _) = run(
+            &[
+                SESSION,
+                &count(1),
+                &initial,
+                &latest,
+                &count(2),
+                &changed,
+                &latest,
+            ],
+            &[1, 3, 3],
+        );
+        let (restarted, _) = run(&[SESSION, &count(2), &changed], &[1]);
+        for (items, expected) in [
+            (pending, vec!["item-1", "item-1", "item-2", "item-3"]),
+            (restarted, vec!["item-3"]),
+        ] {
+            let shared = Shared {
+                config: Config::parse(include_str!("../config.example.toml")).unwrap(),
+                depth: AtomicUsize::new(items.len()),
+            };
+            let (tx, rx) = mpsc::channel();
+            let clock = Cell::new(items.last().unwrap().detected);
+            let retry = items.len() > 1;
+            for item in items {
+                tx.send(item).unwrap();
+            }
+            drop(tx);
+            let mut messages = Vec::new();
+            let mut summaries = 0;
+            deliver(
+                &shared,
+                rx,
+                |text| {
+                    if let Some((_, body)) = text.split_once("\n\n") {
+                        messages.push(body.to_owned());
+                        if retry && messages.len() == 1 {
+                            return Err(DeliveryError::ResponseLost);
+                        }
+                    } else {
+                        summaries += 1;
+                        assert!(text.contains("восстановлена") && text.contains("1 с."));
+                    }
+                    Ok(())
+                },
+                || clock.get(),
+                |delay| clock.set(clock.get() + delay),
+            );
+            assert_eq!(messages, expected);
+            assert_eq!(summaries, usize::from(retry));
+        }
     }
 
     #[test]

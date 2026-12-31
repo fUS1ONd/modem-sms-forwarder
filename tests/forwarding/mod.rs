@@ -206,9 +206,13 @@ fn one_page_forwarding_through_proxy_survives_restart() {
     assert!(sync["duration_ms"].is_number());
     // Telegram ещё не подтвердил первую SMS. Опрос должен пополнить очередь.
     items[0] = sms(8, 1, "a", "during");
+    items[1] = sms(10, 0, "spam", "also_skip");
     latest(&items[0]);
     full(&items);
-    assert_eq!(service.event("sync")["queue_depth"], 3);
+    let sync = service.event("sync");
+    assert_eq!(sync["queue_depth"], 3);
+    assert_eq!(sync["excluded"], 1);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     release.send(()).unwrap();
     service.delivered();
     service.delivered();
