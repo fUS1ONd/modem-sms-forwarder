@@ -673,6 +673,90 @@ fn scripted_fixture(
 }
 
 #[test]
+fn broken_proxy_is_not_probed_until_the_first_sms() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = setup_workspace(
+        &listener.local_addr().unwrap().to_string(),
+        proxy.local_addr().unwrap().port(),
+        "UTC",
+        &tls_fixture("api.telegram.org").ca_pem,
+    );
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    modem_count(&listener, 0);
+    modem_list(&listener, 50, &[]);
+    assert_eq!(service.event("sync")["queue_depth"], 0);
+    modem_list(&listener, 1, &[]);
+    let row = [sms_xml(1, 0, "a", "", "first")];
+    modem_list(&listener, 1, &row);
+    modem_count(&listener, 1);
+    assert_eq!(
+        proxy.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    modem_list(&listener, 50, &row);
+    assert_eq!(service.event("sync")["queue_depth"], 1);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match proxy.accept() {
+            Ok((stream, _)) => {
+                drop(stream);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("нет подключения к прокси: {e}"),
+        }
+    }
+    let failure = service.event("delivery");
+    assert_eq!(failure["error"], "channel_unavailable");
+    assert_eq!(failure["attempt"], 1);
+    assert_eq!(failure["duration_ms"], 0);
+    assert_eq!(failure["queue_depth"], 1);
+    service.stop();
+}
+
+#[test]
+fn rate_limited_warning_delays_the_next_sms_without_repeating() {
+    let (listener, dir, finish) = scripted_fixture(vec![
+        (
+            400,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
+        ),
+        (
+            429,
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":2}}"#,
+        ),
+    ]);
+    let service = Service::start(dir.path());
+    modem_session(&listener);
+    let rows = [
+        sms_xml(2, 0, "a", "", "second"),
+        sms_xml(1, 0, "a", "", "first"),
+    ];
+    modem_count(&listener, 2);
+    modem_list(&listener, 50, &rows);
+    assert_eq!(service.event("sync")["queue_depth"], 2);
+    assert_eq!(service.event("delivery")["result"], "rejected");
+    let warning = service.event("delivery");
+    assert_eq!(warning["type"], "rejection_warning");
+    assert_eq!(warning["error"], "rate_limited");
+    assert_eq!(warning["retry_delay_ms"], 2000);
+    let sent = service.event("delivery");
+    assert_eq!(sent["type"], "sms");
+    assert_eq!(sent["result"], "ok");
+    assert!(sent["delivery_latency_ms"].as_u64().unwrap() >= 2000);
+    service.stop();
+    let requests = finish();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].body.contains("MARKER_second"));
+}
+
+#[test]
 fn restart_during_rate_limit_forgets_pending_read_and_removed_sms() {
     let (listener, dir, finish) = scripted_fixture(vec![(
         429,
