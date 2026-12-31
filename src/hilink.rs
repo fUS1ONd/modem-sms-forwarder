@@ -162,14 +162,21 @@ impl<'a> Client<'a> {
         }
     }
 
-    pub(crate) fn inbox(&mut self, snapshot: bool) -> Result<Vec<Sms>> {
+    fn begin_read(&mut self) -> Result<()> {
         self.retries_left = 2;
         if self.cookie.is_empty() {
             self.session()?;
         }
-        if !snapshot {
-            return self.list(1, parse_sms);
-        }
+        Ok(())
+    }
+
+    pub(crate) fn latest(&mut self) -> Result<Option<Sms>> {
+        self.begin_read()?;
+        Ok(self.list(1, parse_sms)?.pop())
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Result<Vec<Sms>> {
+        self.begin_read()?;
         let total = self.request("/api/sms/sms-count", None, |root| {
             number(root, "LocalInbox")
         })?;

@@ -116,11 +116,11 @@ impl Inbox {
         page: Vec<Sms>,
         filters: &Filters,
         format: &Formatter<'_>,
+        now: Timestamp,
         detected: Instant,
     ) -> Batch {
         self.latest = page.first().map(Sms::identity);
         let mut batch = Batch::default();
-        let now = Timestamp::now();
         for sms in page.into_iter().rev() {
             if !self.seen.insert(sms.identity()) {
                 continue;
@@ -160,21 +160,29 @@ mod tests {
         let format = Formatter::new(&config).unwrap();
         let mut inbox = Inbox::default();
         let mut detected = Instant::now();
-        let empty = inbox.accept(vec![], &config.filters, &format, detected);
+        let mut now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+        let empty = inbox.accept(vec![], &config.filters, &format, now, detected);
         assert!(empty.pending.is_empty());
         assert!(!inbox.changed(None));
-        detected += std::time::Duration::from_secs(1);
+        let interval = std::time::Duration::from_secs(1);
+        detected += interval;
+        now += interval;
         let mut read = sms(1, "Sender", "", "new");
         read.unread = false;
         assert!(inbox.changed(Some(&read)));
-        let live = inbox.accept(vec![read], &config.filters, &format, detected);
+        let live = inbox.accept(vec![read], &config.filters, &format, now, detected);
         assert_eq!(live.pending.len(), 1);
         assert_eq!(live.pending[0].detected, detected);
+        assert!(
+            live.pending[0]
+                .text
+                .contains("обнаружено 01.03.2026 13:00:01 МСК")
+        );
         let unread = sms(1, "Sender", "", "new");
         assert!(!inbox.changed(Some(&unread)));
         assert!(
             inbox
-                .accept(vec![unread], &config.filters, &format, detected)
+                .accept(vec![unread], &config.filters, &format, now, detected)
                 .pending
                 .is_empty()
         );
@@ -184,6 +192,8 @@ mod tests {
     fn fifo_uses_stable_chronology_or_reverse_modem_order() {
         let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
         let format = Formatter::new(&config).unwrap();
+        let now = "2026-03-01T10:00:00Z".parse().unwrap();
+        let detected = Instant::now();
         let order = |date| {
             let page = vec![
                 sms(1, "A", "2024-01-01 10:00:00", ""),
@@ -191,7 +201,7 @@ mod tests {
                 sms(3, "C", "2024-01-01 11:00:00", ""),
             ];
             let mut inbox = Inbox::default();
-            let batch = inbox.accept(page, &config.filters, &format, Instant::now());
+            let batch = inbox.accept(page, &config.filters, &format, now, detected);
             batch
                 .pending
                 .into_iter()

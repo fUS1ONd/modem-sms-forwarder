@@ -18,7 +18,7 @@ pub fn install_panic_handler() {
 }
 
 pub fn run(config: Config, secrets: Secrets) -> Result<(), String> {
-    let log_stop = !matches!(config.logging.level.as_str(), "warn" | "error");
+    let log_stop = config.logging.allows("info");
     let (poll, deliver) = modem_sms_forwarder::forwarding::tasks(config, secrets);
     supervise(poll, deliver, log_stop)
 }

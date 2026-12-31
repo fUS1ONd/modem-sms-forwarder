@@ -5,6 +5,7 @@ use crate::{
     sms::{Formatter, Inbox, Notification},
     telegram::{self, DeliveryError},
 };
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -23,13 +24,7 @@ struct Shared {
 
 impl Shared {
     fn log(&self, level: &str, mut event: Value) {
-        let enabled = match self.config.logging.level.as_str() {
-            "error" => level == "error",
-            "warn" => matches!(level, "error" | "warn"),
-            "info" => level != "debug",
-            _ => true,
-        };
-        if enabled {
+        if self.config.logging.allows(level) {
             event["level"] = level.into();
             event["queue_depth"] = self.depth.load(Ordering::Relaxed).into();
             eprintln!("{event}");
@@ -79,21 +74,24 @@ fn poll(shared: &Shared, tx: mpsc::Sender<Notification>, sleep: impl Fn(Duration
         let start = Instant::now();
         let initial = !inbox.initialized;
         let result = if initial || failures > 0 {
-            modem.inbox(true).map(|page| Some((page, Instant::now())))
+            modem
+                .snapshot()
+                .map(|page| Some((page, Timestamp::now(), Instant::now())))
         } else {
-            modem.inbox(false).and_then(|latest| {
-                if !inbox.changed(latest.first()) {
+            modem.latest().and_then(|latest| {
+                if !inbox.changed(latest.as_ref()) {
                     return Ok(None);
                 }
+                let now = Timestamp::now();
                 let detected = Instant::now();
-                modem.inbox(true).map(|page| Some((page, detected)))
+                modem.snapshot().map(|page| Some((page, now, detected)))
             })
         };
         let duration = start.elapsed().as_millis();
         match result {
-            Ok(Some((page, detected))) => {
+            Ok(Some((page, now, detected))) => {
                 let records = page.len();
-                let batch = inbox.accept(page, &config.filters, &format, detected);
+                let batch = inbox.accept(page, &config.filters, &format, now, detected);
                 shared
                     .depth
                     .fetch_add(batch.pending.len(), Ordering::Relaxed);
@@ -146,14 +144,13 @@ fn deliver(
     mut send: impl FnMut(&str) -> Result<(), DeliveryError>,
     mut sleep: impl FnMut(Duration),
 ) {
-    let mut rejected = Vec::new();
     for item in rx {
+        if shared.config.filters.excludes(&item.sender) {
+            shared.depth.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
         let mut attempt = 0u32;
         loop {
-            if shared.config.filters.excludes(&item.sender) {
-                shared.depth.fetch_sub(1, Ordering::Relaxed);
-                break;
-            }
             attempt = attempt.saturating_add(1);
             match send(&item.text) {
                 Ok(()) => {
@@ -170,7 +167,6 @@ fn deliver(
                     break;
                 }
                 Err(DeliveryError::RequestRejected) => {
-                    rejected.push(item);
                     shared.depth.fetch_sub(1, Ordering::Relaxed);
                     shared.log(
                         "error",
@@ -179,6 +175,7 @@ fn deliver(
                             "attempt": attempt, "error": DeliveryError::RequestRejected.code()
                         }),
                     );
+                    drop(item);
                     break;
                 }
                 Err(error) => {
@@ -225,8 +222,9 @@ mod tests {
                 unread: true,
             })
             .collect();
+        let now = "2026-03-01T10:00:00Z".parse().unwrap();
         let mut batch = inbox
-            .accept(page, &config.filters, &format, Instant::now())
+            .accept(page, &config.filters, &format, now, Instant::now())
             .pending
             .into_iter();
         let mut shared = Shared {

@@ -109,6 +109,19 @@ impl Default for Logging {
     }
 }
 
+impl Logging {
+    fn rank(level: &str) -> Option<usize> {
+        ["error", "warn", "info", "debug", "trace"]
+            .iter()
+            .position(|&name| name == level)
+    }
+
+    pub fn allows(&self, level: &str) -> bool {
+        matches!((Self::rank(level), Self::rank(&self.level)),
+            (Some(event), Some(limit)) if event <= limit)
+    }
+}
+
 impl Config {
     pub fn parse(input: &str) -> Result<Self, String> {
         let decoder = toml::Deserializer::parse(input).map_err(|e| syntax_error(input, &e))?;
@@ -212,10 +225,7 @@ impl Config {
         if !(1..=86400).contains(&m.outage_alert_delay_secs) {
             return Err("monitoring.outage_alert_delay_secs вне диапазона 1..86400".into());
         }
-        if !matches!(
-            self.logging.level.as_str(),
-            "error" | "warn" | "info" | "debug" | "trace"
-        ) {
+        if Logging::rank(&self.logging.level).is_none() {
             return Err("logging.level допускает error, warn, info, debug или trace".into());
         }
         Ok(())
