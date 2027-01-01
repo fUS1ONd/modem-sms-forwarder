@@ -41,6 +41,12 @@ impl Service {
                     "http:",
                     "chat_id",
                     "SessionID",
+                    "0042",
+                    "004281",
+                    "012345",
+                    "123456",
+                    "Скопировать",
+                    "copy_text",
                 ] {
                     assert!(!line.contains(marker));
                 }
@@ -57,6 +63,21 @@ impl Service {
         let event = self.events.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(event["event"], name, "{event}");
         event
+    }
+
+    fn next_event_within(&self, name: &str, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = self.events.recv_timeout(remaining).unwrap();
+            if event["event"] == name {
+                return event;
+            }
+            assert!(
+                matches!(event["event"].as_str(), Some("sync" | "state" | "poll")),
+                "unexpected event while waiting for {name}: {event}"
+            );
+        }
     }
 
     fn delivered(&self) {
@@ -529,5 +550,372 @@ fn sim_transitions_are_logged_and_reported_through_socks() {
         let payload: Value = serde_json::from_str(&req.body).unwrap();
         let text = payload["text"].as_str().unwrap();
         assert!(text.contains(expected) && text.contains("UTC") && !text.contains("MARKER"));
+        assert!(payload.get("entities").is_none());
+        assert!(payload.get("reply_markup").is_none());
+        assert!(payload.get("parse_mode").is_none());
+    }
+}
+
+fn spawn_scripted_telegram(
+    server_config: Arc<ServerConfig>,
+    responses: Vec<ServerBehavior>,
+) -> (
+    u16,
+    Arc<AtomicBool>,
+    thread::JoinHandle<Vec<CapturedRequest>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut script = responses.into_iter();
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let Ok(conn) = ServerConnection::new(Arc::clone(&server_config)) else {
+                        continue;
+                    };
+                    let mut tls = StreamOwned::new(conn, stream);
+                    let Ok((mut reader, req)) = read_http_request(&mut tls) else {
+                        continue;
+                    };
+                    captured.push(req);
+                    let behavior = script.next().unwrap_or(ServerBehavior::Respond {
+                        status: 200,
+                        body: r#"{"ok":true}"#,
+                    });
+                    match behavior {
+                        ServerBehavior::Respond { status, body } => {
+                            let reason = match status {
+                                200 => "OK",
+                                400 => "Bad Request",
+                                429 => "Too Many Requests",
+                                502 => "Bad Gateway",
+                                _ => "Status",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\n\
+                                 Content-Type: application/json\r\n\
+                                 Content-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = reader.get_mut().write_all(resp.as_bytes());
+                            let _ = reader.get_mut().flush();
+                        }
+                        ServerBehavior::DropAfterRequest => drop(reader),
+                        ServerBehavior::HangAfterRequest => {
+                            let _ = reader
+                                .get_mut()
+                                .sock
+                                .set_read_timeout(Some(Duration::from_secs(2)));
+                            let deadline = Instant::now() + Duration::from_secs(12);
+                            while Instant::now() < deadline && !stop_flag.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            drop(reader);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        captured
+    });
+
+    (port, stop, handle)
+}
+
+fn recover_utf16_entities(payload: &Value) -> Vec<String> {
+    let text = payload["text"].as_str().unwrap();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let entities = payload["entities"].as_array().unwrap();
+    entities
+        .iter()
+        .map(|entity| {
+            assert_eq!(entity["type"], "code");
+            let offset = entity["offset"].as_u64().unwrap() as usize;
+            let length = entity["length"].as_u64().unwrap() as usize;
+            String::from_utf16(&units[offset..offset + length]).unwrap()
+        })
+        .collect()
+}
+
+fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
+    let keyboard = payload["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap();
+    assert_eq!(keyboard.len(), expected.len());
+    for (row, &value) in keyboard.iter().zip(expected) {
+        let row = row.as_array().unwrap();
+        assert_eq!(row.len(), 1);
+        let button = &row[0];
+        assert_eq!(button["text"], format!("📋 Скопировать {value}"));
+        assert_eq!(button["copy_text"]["text"], value);
+        assert!(button.get("callback_data").is_none());
+    }
+}
+
+fn run_single_sms_scenario(
+    sender: &str,
+    content: &str,
+    responses: Vec<ServerBehavior>,
+    expected_outcome: impl FnOnce(&Service),
+) -> (Vec<ProxyObservation>, Vec<CapturedRequest>) {
+    let tls = tls_fixture("api.telegram.org");
+    let (port, tg_stop, tg_handle) = spawn_scripted_telegram(tls.server_config, responses);
+    let (proxy, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
+        target_port: port,
+        expected_auth: None,
+        reject_auth: false,
+    });
+    let (listener, dir) = workspace(proxy, &tls.ca_pem, "Europe/Moscow");
+    let config_path = dir.path().join("config.toml");
+    let config = fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("fast_interval_secs = 1", "fast_interval_secs = 60");
+    fs::write(config_path, config).unwrap();
+    let service = Service::start(dir.path());
+    modem(
+        &listener,
+        "session",
+        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
+    );
+    let item = format!(
+        "<Message><Index>1</Index><Phone>{sender}</Phone><Smstat>0</Smstat><Content>{content}</Content><Date>2026-03-01 12:00:00</Date></Message>"
+    );
+    modem(
+        &listener,
+        "count",
+        "<response><LocalInbox>1</LocalInbox></response>",
+    );
+    modem(&listener, "50", &page(&[item]));
+    modem(&listener, "status", "<response/>");
+    assert_eq!(service.event("sync")["new"], 1);
+    expected_outcome(&service);
+    service.stop();
+    proxy_stop.store(true, Ordering::Release);
+    tg_stop.store(true, Ordering::Release);
+    (proxy_handle.join().unwrap(), tg_handle.join().unwrap())
+}
+
+#[test]
+fn forwards_digital_codes_with_utf16_entities_copy_buttons_and_no_leaks() {
+    let content = "🔑 Карта *4321. Сумма 1500 ₽. Код: 0042. OTP: 123456. Повтор кода: 0042";
+    let (routes, requests) = run_single_sms_scenario(
+        "Bank 🚀 999999",
+        content,
+        vec![ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        }],
+        |service| service.delivered(),
+    );
+    assert_eq!(routes.len(), 1);
+    assert!(routes.iter().all(|r| r.atyp == Some(3)
+        && r.domain.as_deref() == Some("api.telegram.org")
+        && r.port == Some(443)));
+    assert_eq!(requests.len(), 1);
+    let payload: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert!(payload.get("parse_mode").is_none());
+    assert_eq!(payload["link_preview_options"]["is_disabled"], true);
+    assert_eq!(
+        payload["text"].as_str().unwrap(),
+        format!("Bank 🚀 999999 · SIM 0012\n01.03.2026 12:00:00 МСК\n\n{content}")
+    );
+    assert_eq!(recover_utf16_entities(&payload), ["0042", "123456", "0042"]);
+    assert_copy_buttons(&payload, &["0042", "123456"]);
+
+    // Убеждаемся, что без совпадений поля entities и reply_markup отсутствуют.
+    let (_, plain_requests) = run_single_sms_scenario(
+        "Код 888888",
+        "Баланс карты *4321 составляет 15420,50 ₽.",
+        vec![ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        }],
+        |service| service.delivered(),
+    );
+    assert_eq!(plain_requests.len(), 1);
+    let plain_payload: Value = serde_json::from_str(&plain_requests[0].body).unwrap();
+    assert!(plain_payload.get("parse_mode").is_none());
+    assert!(plain_payload.get("entities").is_none());
+    assert!(plain_payload.get("reply_markup").is_none());
+    assert_eq!(plain_payload["link_preview_options"]["is_disabled"], true);
+}
+
+#[test]
+fn falls_back_once_on_explicit_markup_and_keyboard_errors() {
+    for error_body in [
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#,
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
+    ] {
+        let (_, requests) = run_single_sms_scenario(
+            "MARKER_bank",
+            "MARKER_Ваш код: 012345",
+            vec![
+                ServerBehavior::Respond {
+                    status: 400,
+                    body: error_body,
+                },
+                ServerBehavior::Respond {
+                    status: 200,
+                    body: r#"{"ok":true}"#,
+                },
+            ],
+            |service| service.delivered(),
+        );
+        assert_eq!(requests.len(), 2);
+        let first: Value = serde_json::from_str(&requests[0].body).unwrap();
+        let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(recover_utf16_entities(&first), ["012345"]);
+        assert_copy_buttons(&first, &["012345"]);
+        assert_eq!(first["text"], second["text"]);
+        assert!(second.get("entities").is_none());
+        assert!(second.get("reply_markup").is_none());
+        assert!(second.get("parse_mode").is_none());
+        assert_eq!(second["link_preview_options"]["is_disabled"], true);
+    }
+
+    // Отказ повторной попытки без оформления не вызывает цикл и отправляет предупреждение без разметки.
+    let (_, failed_requests) = run_single_sms_scenario(
+        "MARKER_bank",
+        "MARKER_Ваш код: 012345",
+        vec![
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#,
+            },
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE IS TOO LONG"}"#,
+            },
+            ServerBehavior::Respond {
+                status: 200,
+                body: r#"{"ok":true}"#,
+            },
+        ],
+        |service| {
+            let rejected = service.event("delivery");
+            assert_eq!(rejected["result"], "rejected");
+            assert_eq!(rejected["attempt"], 1);
+            let warning = service.event("delivery");
+            assert_eq!(warning["type"], "rejection_warning");
+            assert_eq!(warning["result"], "ok");
+        },
+    );
+    assert_eq!(failed_requests.len(), 3);
+    let warning: Value = serde_json::from_str(&failed_requests[2].body).unwrap();
+    assert!(warning.get("entities").is_none());
+    assert!(warning.get("reply_markup").is_none());
+    assert!(warning["text"].as_str().unwrap().contains("отклонил SMS"));
+
+    // Отказ повторной попытки по reply_markup не зацикливает fallback и классифицируется как channel_unavailable.
+    let (_, no_loop_requests) = run_single_sms_scenario(
+        "MARKER_bank",
+        "MARKER_Ваш код: 012345",
+        vec![
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
+            },
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: reply_markup is invalid"}"#,
+            },
+            ServerBehavior::Respond {
+                status: 200,
+                body: r#"{"ok":true}"#,
+            },
+        ],
+        |service| {
+            let err = service.event("delivery");
+            assert_eq!(err["result"], "error");
+            assert_eq!(err["error"], "channel_unavailable");
+            assert_eq!(err["attempt"], 1);
+            let ok = service.event("delivery");
+            assert_eq!(ok["result"], "ok");
+            assert_eq!(ok["attempt"], 2);
+            assert_eq!(service.event("recovery")["type"], "delivery_summary");
+        },
+    );
+    assert_eq!(no_loop_requests.len(), 4);
+    let fallback_plain: Value = serde_json::from_str(&no_loop_requests[1].body).unwrap();
+    let retry_with_markup: Value = serde_json::from_str(&no_loop_requests[2].body).unwrap();
+    assert!(fallback_plain.get("entities").is_none());
+    assert!(fallback_plain.get("reply_markup").is_none());
+    assert_eq!(recover_utf16_entities(&retry_with_markup), ["012345"]);
+    assert_copy_buttons(&retry_with_markup, &["012345"]);
+}
+
+#[test]
+fn does_not_strip_markup_on_rate_limit_server_error_unknown_400_or_lost_response() {
+    for (first, expected_error) in [
+        (
+            ServerBehavior::Respond {
+                status: 429,
+                body: r#"{"ok":false,"error_code":429,"parameters":{"retry_after":1}}"#,
+            },
+            "rate_limited",
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 502,
+                body: "Bad Gateway",
+            },
+            "channel_unavailable",
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+            },
+            "channel_unavailable",
+        ),
+        (ServerBehavior::DropAfterRequest, "response_lost"),
+        (ServerBehavior::HangAfterRequest, "response_lost"),
+    ] {
+        let (_, requests) = run_single_sms_scenario(
+            "MARKER_bank",
+            "MARKER_Ваш код: 004281",
+            vec![
+                first,
+                ServerBehavior::Respond {
+                    status: 200,
+                    body: r#"{"ok":true}"#,
+                },
+            ],
+            |service| {
+                let err = service.next_event_within("delivery", Duration::from_secs(15));
+                assert_eq!(err["result"], "error");
+                assert_eq!(err["error"], expected_error);
+                assert_eq!(err["attempt"], 1);
+                let ok = service.next_event_within("delivery", Duration::from_secs(15));
+                assert_eq!(ok["result"], "ok");
+                assert_eq!(ok["attempt"], 2);
+                let summary = service.next_event_within("recovery", Duration::from_secs(5));
+                assert_eq!(summary["type"], "delivery_summary");
+            },
+        );
+        // Две попытки SMS + сводка восстановления; повторная попытка SMS сохраняет оформление.
+        assert_eq!(requests.len(), 3, "error={expected_error}");
+        let req1: Value = serde_json::from_str(&requests[0].body).unwrap();
+        let req2: Value = serde_json::from_str(&requests[1].body).unwrap();
+        let req3: Value = serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(recover_utf16_entities(&req1), ["004281"]);
+        assert_eq!(recover_utf16_entities(&req2), ["004281"]);
+        assert_copy_buttons(&req2, &["004281"]);
+        assert!(req3.get("entities").is_none());
+        assert!(req3.get("reply_markup").is_none());
     }
 }
