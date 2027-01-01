@@ -24,14 +24,20 @@ ALLOWED_TYPES = (
 
 ALLOWED_TYPES_TEXT = ", ".join(ALLOWED_TYPES)
 FORMAT_HINT = "Ожидается формат: <type>: <результат по-русски> без точки в конце."
-MACHINE_MERGE_RE = re.compile(r"^Merge ")
+MACHINE_MERGE_RE = re.compile(
+    r"^Merge (?:pull request #\d+|branch |remote-tracking branch |tag |commit |made by )"
+)
 
 
 def first_line(text: str) -> str:
     if not text:
         return ""
-    lines = text.splitlines()
-    return lines[0] if lines else ""
+    # Режем только по LF (с учётом CRLF), чтобы \r в середине строки и Unicode-разделители
+    # не обрезали заголовок и не скрывали конечную точку.
+    line = text.split("\n", 1)[0]
+    if line.endswith("\r"):
+        line = line[:-1]
+    return line
 
 
 def validate_title(raw_title: str) -> Optional[str]:
@@ -48,7 +54,13 @@ def validate_title(raw_title: str) -> Optional[str]:
 
     commit_type, description = title.split(": ", 1)
 
-    if commit_type != commit_type.strip() or any(ch.isspace() for ch in commit_type):
+    if ":" in commit_type:
+        return (
+            "неверный разделитель (после типа требуется двоеточие и пробел ': '). "
+            f"{FORMAT_HINT}"
+        )
+
+    if any(ch.isspace() for ch in commit_type):
         return (
             "неверный разделитель (лишний пробел перед ': ' или внутри типа). "
             f"{FORMAT_HINT}"
@@ -70,38 +82,48 @@ def validate_title(raw_title: str) -> Optional[str]:
 
 
 def read_commit_range(commit_range: str) -> list[tuple[str, str]]:
-    if ".." not in commit_range:
+    if ".." not in commit_range or "..." in commit_range:
         raise ValueError(
             f"неверный формат диапазона '{commit_range}' (ожидается <base>..<head>)"
         )
 
     base, head = commit_range.split("..", 1)
-    if not base or not head:
+    if (
+        not base
+        or not head
+        or ".." in head
+        or base.startswith("-")
+        or head.startswith("-")
+    ):
         raise ValueError(
             f"неверный формат диапазона '{commit_range}' (ожидается <base>..<head>)"
         )
 
     proc = subprocess.run(
-        ["git", "rev-list", "--no-merges", "--format=%H%x1f%s%x1e", f"{base}..{head}"],
+        [
+            "git",
+            "log",
+            "--no-merges",
+            "--format=%H%x1f%s%x00",
+            "--end-of-options",
+            f"{base}..{head}",
+        ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or "ошибка git rev-list"
+        detail = proc.stderr.strip() or proc.stdout.strip() or "ошибка git log"
         raise RuntimeError(f"не удалось получить коммиты диапазона '{commit_range}': {detail}")
 
     commits: list[tuple[str, str]] = []
-    for record in proc.stdout.split("\x1e"):
-        record = record.strip("\n")
-        if not record:
+    for record in proc.stdout.split("\x00"):
+        record = record.lstrip("\n")
+        if not record or "\x1f" not in record:
             continue
-        lines = record.splitlines()
-        # git rev-list --format вставляет строку "commit <sha>" перед пользовательским форматом.
-        payload = next((line for line in lines if "\x1f" in line), "")
-        if not payload:
-            continue
-        sha, subject = payload.split("\x1f", 1)
+        sha, subject = record.split("\x1f", 1)
         commits.append((sha.strip(), subject))
     return commits
 
@@ -119,7 +141,7 @@ def check_pr_title(pr_title: str) -> int:
 def check_commit_range(commit_range: str) -> int:
     try:
         commits = read_commit_range(commit_range)
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"Ошибка проверки коммитов: {exc}", file=sys.stderr)
         return 1
 
