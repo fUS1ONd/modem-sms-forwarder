@@ -138,6 +138,9 @@ pub fn validate_corpus(corpus: &CorpusFile) -> Result<(), Vec<String>> {
     if corpus.sources.is_empty() {
         errors.push("sources must not be empty".to_string());
     }
+    if corpus.cases.is_empty() {
+        errors.push("cases must not be empty".to_string());
+    }
 
     let mut source_ids = BTreeSet::new();
     for (idx, src) in corpus.sources.iter().enumerate() {
@@ -155,21 +158,38 @@ pub fn validate_corpus(corpus: &CorpusFile) -> Result<(), Vec<String>> {
     }
 
     let mut case_ids = BTreeSet::new();
-    let mut seen_texts = std::collections::BTreeMap::<String, &str>::new();
+    let mut case_families = BTreeSet::new();
+    let mut seen_texts = BTreeMap::<String, &str>::new();
     for (idx, case) in corpus.cases.iter().enumerate() {
         let label = if case.id.trim().is_empty() {
             format!("case[{idx}]")
         } else {
-            case.id.clone()
+            case.id.trim().to_string()
         };
 
         if case.id.trim().is_empty() {
             errors.push(format!("{label}: id must not be empty"));
-        } else if !case_ids.insert(case.id.as_str()) {
-            errors.push(format!("{label}: duplicate id"));
+        } else {
+            if case.id != case.id.trim() {
+                errors.push(format!(
+                    "{label}: id must not have leading or trailing whitespace"
+                ));
+            }
+            if !case_ids.insert(case.id.trim()) {
+                errors.push(format!("{label}: duplicate id"));
+            }
         }
         if case.family.trim().is_empty() {
             errors.push(format!("{label}: family must not be empty"));
+        } else {
+            if case.family != case.family.trim() {
+                errors.push(format!(
+                    "{label}: family must not have leading or trailing whitespace"
+                ));
+            }
+            if !case_families.insert(case.family.trim()) {
+                errors.push(format!("{label}: duplicate family"));
+            }
         }
         if !VALID_LANGS.contains(&case.lang.as_str()) {
             errors.push(format!("{label}: invalid lang: {}", case.lang));
@@ -235,14 +255,21 @@ pub fn validate_corpus(corpus: &CorpusFile) -> Result<(), Vec<String>> {
                 errors.push(format!("{label}: match[{m_idx}] {err}"));
             }
 
-            if m.copy_value != m.substring {
-                let valid_delim = is_delimited_3_3(&m.substring)
-                    && m.copy_value == format!("{}{}", &m.substring[..3], &m.substring[4..7]);
-                if !valid_delim {
+            if is_google_prefixed_code(&m.substring) {
+                errors.push(format!(
+                    "{label}: match[{m_idx}] Google code substring must exclude 'G-' prefix"
+                ));
+            } else if is_delimited_3_3(&m.substring) {
+                let expected_copy = format!("{}{}", &m.substring[..3], &m.substring[4..7]);
+                if m.copy_value != expected_copy {
                     errors.push(format!(
-                        "{label}: match[{m_idx}] invalid copy_value normalization"
+                        "{label}: match[{m_idx}] delimited 3-3 copy_value must strip hyphen"
                     ));
                 }
+            } else if m.copy_value != m.substring {
+                errors.push(format!(
+                    "{label}: match[{m_idx}] invalid copy_value normalization"
+                ));
             }
         }
 
@@ -281,6 +308,13 @@ pub fn validate_corpus(corpus: &CorpusFile) -> Result<(), Vec<String>> {
     } else {
         Err(errors)
     }
+}
+
+fn is_google_prefixed_code(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix("G-") else {
+        return false;
+    };
+    digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn label_ref(id: &str) -> &str {
@@ -472,9 +506,11 @@ fn collapse_amount_tokens(tokens: &[String]) -> String {
         }
         if i + 1 < tokens.len() && is_num_like_token(&tokens[i]) && is_currency_word(&tokens[i + 1])
         {
-            let trail = tokens[i + 1]
-                .trim_start_matches(|c: char| !matches!(c, ',' | ';' | ':' | '!' | '?' | ')'));
-            merged.push(format!("<AMOUNT>{trail}"));
+            let lead = if tokens[i].starts_with('(') { "(" } else { "" };
+            let trail = tokens[i + 1].trim_start_matches(|c: char| {
+                !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')')
+            });
+            merged.push(format!("{lead}<AMOUNT>{trail}"));
             i += 2;
             continue;
         }
@@ -482,6 +518,49 @@ fn collapse_amount_tokens(tokens: &[String]) -> String {
         i += 1;
     }
     merged.join(" ")
+}
+
+struct AggregatedCounts {
+    total: usize,
+    by_lang: BTreeMap<String, usize>,
+    by_category: BTreeMap<String, usize>,
+    by_source: BTreeMap<String, usize>,
+    unique_families: usize,
+    unique_templates: usize,
+}
+
+fn aggregate_cases<'a>(cases: impl IntoIterator<Item = &'a CorpusCase>) -> AggregatedCounts {
+    let mut by_lang = BTreeMap::new();
+    let mut by_category = BTreeMap::new();
+    let mut by_source = BTreeMap::new();
+    let mut families = BTreeSet::new();
+    let mut templates = BTreeSet::new();
+    let mut total = 0usize;
+
+    for lang in VALID_LANGS {
+        by_lang.insert((*lang).to_string(), 0);
+    }
+    for cat in VALID_CATEGORIES {
+        by_category.insert((*cat).to_string(), 0);
+    }
+
+    for case in cases {
+        total += 1;
+        *by_lang.entry(case.lang.clone()).or_insert(0) += 1;
+        *by_category.entry(case.category.clone()).or_insert(0) += 1;
+        *by_source.entry(case.source.clone()).or_insert(0) += 1;
+        families.insert(case.family.as_str());
+        templates.insert(normalize_template(&case.text));
+    }
+
+    AggregatedCounts {
+        total,
+        by_lang,
+        by_category,
+        by_source,
+        unique_families: families.len(),
+        unique_templates: templates.len(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,35 +576,15 @@ pub struct SplitStats {
 
 impl SplitStats {
     pub fn from_corpus(corpus: &CorpusFile) -> Self {
-        let mut by_lang = BTreeMap::new();
-        let mut by_category = BTreeMap::new();
-        let mut by_source = BTreeMap::new();
-        let mut families = BTreeSet::new();
-        let mut templates = BTreeSet::new();
-
-        for lang in VALID_LANGS {
-            by_lang.insert((*lang).to_string(), 0);
-        }
-        for cat in VALID_CATEGORIES {
-            by_category.insert((*cat).to_string(), 0);
-        }
-
-        for case in &corpus.cases {
-            *by_lang.entry(case.lang.clone()).or_insert(0) += 1;
-            *by_category.entry(case.category.clone()).or_insert(0) += 1;
-            *by_source.entry(case.source.clone()).or_insert(0) += 1;
-            families.insert(case.family.as_str());
-            templates.insert(normalize_template(&case.text));
-        }
-
+        let counts = aggregate_cases(&corpus.cases);
         Self {
             split: corpus.split.clone(),
-            total: corpus.cases.len(),
-            by_lang,
-            by_category,
-            by_source,
-            unique_families: families.len(),
-            unique_templates: templates.len(),
+            total: counts.total,
+            by_lang: counts.by_lang,
+            by_category: counts.by_category,
+            by_source: counts.by_source,
+            unique_families: counts.unique_families,
+            unique_templates: counts.unique_templates,
         }
     }
 }
@@ -546,43 +605,21 @@ impl CoverageReport {
     pub fn build(main: &CorpusFile, holdout: Option<&CorpusFile>) -> Self {
         let main_stats = SplitStats::from_corpus(main);
         let holdout_stats = holdout.map(SplitStats::from_corpus);
-
-        let mut combined_by_lang = BTreeMap::new();
-        let mut combined_by_category = BTreeMap::new();
-        let mut combined_by_source = BTreeMap::new();
-        let mut families = BTreeSet::new();
-        let mut templates = BTreeSet::new();
-        let mut total = 0usize;
-
-        for lang in VALID_LANGS {
-            combined_by_lang.insert((*lang).to_string(), 0);
-        }
-        for cat in VALID_CATEGORIES {
-            combined_by_category.insert((*cat).to_string(), 0);
-        }
-
-        for corpus in std::iter::once(main).chain(holdout) {
-            total += corpus.cases.len();
-            for case in &corpus.cases {
-                *combined_by_lang.entry(case.lang.clone()).or_insert(0) += 1;
-                *combined_by_category
-                    .entry(case.category.clone())
-                    .or_insert(0) += 1;
-                *combined_by_source.entry(case.source.clone()).or_insert(0) += 1;
-                families.insert(case.family.as_str());
-                templates.insert(normalize_template(&case.text));
-            }
-        }
+        let combined = aggregate_cases(
+            std::iter::once(main)
+                .chain(holdout)
+                .flat_map(|corpus| corpus.cases.iter()),
+        );
 
         Self {
             main: main_stats,
             holdout: holdout_stats,
-            total,
-            combined_by_lang,
-            combined_by_category,
-            combined_by_source,
-            combined_unique_families: families.len(),
-            combined_unique_templates: templates.len(),
+            total: combined.total,
+            combined_by_lang: combined.by_lang,
+            combined_by_category: combined.by_category,
+            combined_by_source: combined.by_source,
+            combined_unique_families: combined.unique_families,
+            combined_unique_templates: combined.unique_templates,
         }
     }
 }

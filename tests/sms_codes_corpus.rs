@@ -410,7 +410,7 @@ fn verifies_utf16_offset_and_length_with_emoji() {
     let byte_start = text.find("0042").unwrap();
     let byte_end = byte_start + 4;
     let span = corpus::byte_span_to_utf16(text, byte_start, byte_end).expect("valid utf-16 span");
-    // "🔐" takes 2 UTF-16 units, " Код: " takes 6 units -> offset 8, length 4
+    // «🔐» занимает 2 единицы UTF-16, « Код: » — 6 единиц -> offset 8, length 4
     assert_eq!(span.offset, 8);
     assert_eq!(span.length, 4);
 
