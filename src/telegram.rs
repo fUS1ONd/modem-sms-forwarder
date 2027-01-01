@@ -207,18 +207,16 @@ fn is_valid_api_base(raw: &str) -> bool {
             .is_some_and(|u| u.has_host() && u.query().is_none() && u.fragment().is_none())
 }
 
-fn is_channel_unavailable_description(description: &str) -> bool {
+fn is_message_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     [
-        "chat not found",
-        "bot was blocked",
-        "user is deactivated",
-        "bot can't initiate conversation",
-        "bot was kicked",
-        "chat_write_forbidden",
-        "have no rights to send",
-        "not enough rights",
-        "group chat was upgraded",
+        "message is too long",
+        "message_too_long",
+        "message text is empty",
+        "message must be non-empty",
+        "message_text_invalid",
+        "can't parse entities",
+        "text must be encoded in utf-8",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -233,15 +231,14 @@ fn classify_error_payload(code: u16, parsed: Option<&TelegramResponse>) -> Deliv
         },
         401 | 403 | 404 | 500..=599 => DeliveryError::ChannelUnavailable,
         400 => match parsed {
-            Some(resp) if !resp.ok => {
-                if resp
-                    .description
-                    .as_deref()
-                    .is_some_and(is_channel_unavailable_description)
-                {
-                    DeliveryError::ChannelUnavailable
-                } else {
-                    DeliveryError::RequestRejected
+            // Неизвестный отказ может относиться ко всему чату.
+            Some(resp) if !resp.ok && resp.error_code == Some(400) => {
+                match resp.description.as_deref() {
+                    Some(description) if is_message_rejection(description) => {
+                        DeliveryError::RequestRejected
+                    }
+                    Some(_) => DeliveryError::ChannelUnavailable,
+                    None => DeliveryError::ResponseLost,
                 }
             }
             _ => DeliveryError::ResponseLost,
@@ -286,62 +283,112 @@ pub fn send_test_with(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<(), DeliveryError> {
-    let api_base = api_base.trim_end_matches('/');
-    if config.chat_id <= 0 || !is_valid_api_base(api_base) {
-        return Err(DeliveryError::ChannelUnavailable);
+    Client::with(
+        config,
+        secrets,
+        api_base,
+        root_certs,
+        connect_timeout,
+        request_timeout,
+    )?
+    .send(TEST_MESSAGE)
+}
+
+pub(crate) struct Client {
+    agent: Agent,
+    url: String,
+    sent: Arc<AtomicBool>,
+    chat_id: i64,
+}
+
+impl Client {
+    pub fn new(config: &Telegram, secrets: &Secrets) -> Result<Self, DeliveryError> {
+        Self::with(
+            config,
+            secrets,
+            DEFAULT_API_BASE,
+            tls::system_roots(),
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
     }
-    let (proxy, allowed_host, allowed_port) = parse_proxy(config, secrets)?;
-    let sent = Arc::new(AtomicBool::new(false));
-    let agent_config = Agent::config_builder()
-        .proxy(Some(proxy))
-        .https_only(true)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(connect_timeout))
-        .timeout_global(Some(request_timeout))
-        .tls_config(tls::rustls_config(root_certs))
-        .build();
-    let connector =
-        ().chain(SocksConnector::default())
-            .chain(SentTrackerConnector {
-                inner: RustlsConnector::default(),
-                sent: Arc::clone(&sent),
-            });
-    let resolver = ProxyOnlyResolver {
-        allowed_host,
-        allowed_port,
-        inner: DefaultResolver::default(),
-    };
-    let agent = Agent::with_parts(agent_config, connector, resolver);
 
-    let url = format!(
-        "{api_base}/bot{}/sendMessage",
-        secrets.telegram_bot_token.expose()
-    );
-    let payload = SendMessagePayload {
-        chat_id: config.chat_id,
-        text: TEST_MESSAGE,
-        link_preview_options: LinkPreviewOptions { is_disabled: true },
-    };
-    let body = serde_json::to_string(&payload).map_err(|_| DeliveryError::RequestRejected)?;
+    fn with(
+        config: &Telegram,
+        secrets: &Secrets,
+        api_base: &str,
+        root_certs: Vec<Certificate<'static>>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self, DeliveryError> {
+        let api_base = api_base.trim_end_matches('/');
+        if config.chat_id <= 0 || !is_valid_api_base(api_base) {
+            return Err(DeliveryError::ChannelUnavailable);
+        }
+        let (proxy, allowed_host, allowed_port) = parse_proxy(config, secrets)?;
+        let sent = Arc::new(AtomicBool::new(false));
+        let agent_config = Agent::config_builder()
+            .proxy(Some(proxy))
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_connect(Some(connect_timeout))
+            .timeout_global(Some(request_timeout))
+            .tls_config(tls::rustls_config(root_certs))
+            .build();
+        let connector =
+            ().chain(SocksConnector::default())
+                .chain(SentTrackerConnector {
+                    inner: RustlsConnector::default(),
+                    sent: Arc::clone(&sent),
+                });
+        let resolver = ProxyOnlyResolver {
+            allowed_host,
+            allowed_port,
+            inner: DefaultResolver::default(),
+        };
+        let agent = Agent::with_parts(agent_config, connector, resolver);
 
-    let mut response = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .send(&body)
-        .map_err(|_| {
-            if sent.load(Ordering::Acquire) {
-                DeliveryError::ResponseLost
-            } else {
-                DeliveryError::ChannelUnavailable
-            }
-        })?;
-    let status = response.status().as_u16();
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES)
-        .read_to_vec()
-        .map_err(|_| DeliveryError::ResponseLost)?;
-    classify_response(status, &bytes)
+        let url = format!(
+            "{api_base}/bot{}/sendMessage",
+            secrets.telegram_bot_token.expose()
+        );
+        Ok(Self {
+            agent,
+            url,
+            sent,
+            chat_id: config.chat_id,
+        })
+    }
+
+    pub fn send(&mut self, text: &str) -> Result<(), DeliveryError> {
+        self.sent.store(false, Ordering::Release);
+        let payload = SendMessagePayload {
+            chat_id: self.chat_id,
+            text,
+            link_preview_options: LinkPreviewOptions { is_disabled: true },
+        };
+        let body = serde_json::to_string(&payload).map_err(|_| DeliveryError::RequestRejected)?;
+
+        let mut response = self
+            .agent
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .send(&body)
+            .map_err(|_| {
+                if self.sent.load(Ordering::Acquire) {
+                    DeliveryError::ResponseLost
+                } else {
+                    DeliveryError::ChannelUnavailable
+                }
+            })?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .map_err(|_| DeliveryError::ResponseLost)?;
+        classify_response(status, &bytes)
+    }
 }

@@ -298,3 +298,34 @@ fn check_modem_does_not_contact_telegram_proxy() {
         "check-modem не должен обращаться к SOCKS5-прокси Telegram"
     );
 }
+
+#[test]
+fn run_reports_invalid_configuration_as_safe_json_in_either_order() {
+    for flags in [
+        [
+            "--config",
+            "config.example.toml",
+            "--secrets-file",
+            "MARKER_missing",
+        ],
+        [
+            "--secrets-file",
+            "MARKER_missing",
+            "--config",
+            "config.example.toml",
+        ],
+    ] {
+        let output = Command::new(BIN).arg("run").args(flags).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(!log.contains("MARKER"));
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["config"], "invalid");
+        assert_eq!(lines[0]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(lines.last().unwrap()["reason"], "configuration");
+    }
+}

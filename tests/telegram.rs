@@ -41,6 +41,7 @@ const ALL_MARKERS: &[&str] = &[
 ];
 
 struct TlsFixture {
+    ca_pem: String,
     ca_der: Vec<u8>,
     server_config: Arc<ServerConfig>,
 }
@@ -69,6 +70,7 @@ fn tls_fixture(san: &str) -> TlsFixture {
         .unwrap();
 
     TlsFixture {
+        ca_pem: ca_cert.pem(),
         ca_der,
         server_config: Arc::new(server_config),
     }
@@ -147,6 +149,18 @@ fn spawn_https_telegram(
     Arc<AtomicBool>,
     thread::JoinHandle<Vec<CapturedRequest>>,
 ) {
+    spawn_telegram_with_gate(server_config, behavior, None)
+}
+
+fn spawn_telegram_with_gate(
+    server_config: Arc<ServerConfig>,
+    behavior: ServerBehavior,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+) -> (
+    u16,
+    Arc<AtomicBool>,
+    thread::JoinHandle<Vec<CapturedRequest>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -169,6 +183,11 @@ fn spawn_https_telegram(
                         continue;
                     };
                     captured.push(req);
+                    if captured.len() == 1
+                        && let Some(gate) = &gate
+                    {
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
                     match behavior {
                         ServerBehavior::Respond { status, body } => {
                             let reason = match status {
@@ -669,6 +688,27 @@ fn classifies_telegram_http_and_post_send_errors() {
         (
             ServerBehavior::Respond {
                 status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE IS TOO LONG"}"#,
+            },
+            DeliveryError::RequestRejected,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: PEER_ID_INVALID"}"#,
+            },
+            DeliveryError::ChannelUnavailable,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
+                body: r#"{"ok":false,"error_code":400}"#,
+            },
+            DeliveryError::ResponseLost,
+        ),
+        (
+            ServerBehavior::Respond {
+                status: 400,
                 body: r#"{"ok":false,"error_code":400,"description":"Bad Request: MARKER_message_text_invalid"}"#,
             },
             DeliveryError::RequestRejected,
@@ -748,7 +788,7 @@ fn classifies_telegram_http_and_post_send_errors() {
         (
             ServerBehavior::Respond {
                 status: 200,
-                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: invalid"}"#,
+                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
             },
             DeliveryError::RequestRejected,
         ),
@@ -800,3 +840,7 @@ fn classifies_telegram_http_and_post_send_errors() {
         assert_no_leaks(&format!("{err:?}"));
     }
 }
+
+#[cfg(unix)]
+#[path = "forwarding/mod.rs"]
+mod forwarding;
