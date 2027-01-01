@@ -2,6 +2,7 @@
 pub mod forwarding;
 pub mod hilink;
 mod memory;
+mod outage;
 mod secrets;
 mod sms;
 pub mod telegram;

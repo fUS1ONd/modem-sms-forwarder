@@ -19,7 +19,29 @@ use std::{
 
 enum Outgoing {
     Sms(Notification),
+    Outage(crate::outage::Notice),
     Notice { kind: &'static str, text: String },
+}
+
+impl Outgoing {
+    fn attempt(
+        &self,
+        format: &Formatter,
+        send: &mut impl FnMut(&str) -> Result<(), DeliveryError>,
+    ) -> Option<(&'static str, Result<(), DeliveryError>)> {
+        match self {
+            Self::Sms(item) => Some(("sms", send(&item.text))),
+            Self::Notice { kind, text } => Some((kind, send(text))),
+            Self::Outage(notice) => {
+                let (kind, text) = notice.message(format)?;
+                let result = send(&text);
+                if matches!(result, Ok(()) | Err(DeliveryError::RequestRejected)) {
+                    notice.finish(kind, result.is_ok());
+                }
+                Some((kind.code(), result))
+            }
+        }
+    }
 }
 
 struct Shared {
@@ -60,7 +82,7 @@ pub fn tasks(config: Config, secrets: Secrets) -> (impl FnOnce(), impl FnOnce())
                 Duration::from_secs(5),
                 None,
             );
-            poll(&poller, tx, modem, Instant::now, |delay| {
+            poll(&poller, tx, modem, Instant::now, Timestamp::now, |delay| {
                 thread::sleep(delay);
                 true
             })
@@ -95,6 +117,7 @@ fn poll(
     tx: mpsc::Sender<Outgoing>,
     mut modem: hilink::Client<'_>,
     clock: impl Fn() -> Instant,
+    wall: impl Fn() -> Timestamp,
     mut wait: impl FnMut(Duration) -> bool,
 ) {
     let config = &shared.config;
@@ -106,28 +129,26 @@ fn poll(
     let mut memory = crate::memory::Monitor::default();
     let mut failures = 0u64;
     let mut last_error = None;
+    let mut outage = crate::outage::Monitor::default();
     loop {
         let start = clock();
         let mut scan = hilink::Scan::default();
         let initial = !inbox.initialized;
-        let full = initial || failures > 0 || start >= full_deadline;
+        let full = initial || start >= full_deadline;
         let result = (|| {
             let changed = full || inbox.changed(modem.latest()?.as_ref());
-            let detected = (Timestamp::now(), clock());
+            let detected = (wall(), clock());
             let counts = modem.counts()?;
             if !changed {
                 return Ok((counts, None));
             }
             let boundary = if full { None } else { inbox.latest() };
             let page = modem.snapshot(counts.local, &mut scan, boundary)?;
-            let (now, detected) = if full {
-                (Timestamp::now(), clock())
-            } else {
-                detected
-            };
+            let (now, detected) = if full { (wall(), clock()) } else { detected };
             Ok::<_, hilink::Error>((counts, Some((page, now, detected))))
         })();
         let duration = clock().duration_since(start).as_millis();
+        let error = result.as_ref().err().copied();
         let counts = match result {
             Ok((counts, Some((page, now, detected)))) => {
                 if full {
@@ -179,7 +200,7 @@ fn poll(
             }
         };
         if let Some(counts) = counts {
-            let now = Timestamp::now();
+            let now = wall();
             let notices = memory.observe(counts, &config.monitoring, |event| {
                 shared.log("info", event)
             });
@@ -190,7 +211,23 @@ fn poll(
                 }
             }
         }
-        let delay = if failures > 0 {
+        let status = match error {
+            Some(error) => Err(error),
+            None => modem.status(),
+        };
+        let failed = status.is_err();
+        if let Some(notice) = outage.observe(
+            status,
+            clock(),
+            wall(),
+            &config.monitoring,
+            |level, event| shared.log(level, event),
+        ) && tx.send(Outgoing::Outage(notice)).is_err()
+        {
+            return;
+        }
+        let delay = if failed {
+            full_deadline = start;
             Duration::from_secs(config.polling.fast_interval_secs.into())
         } else {
             config
@@ -198,7 +235,7 @@ fn poll(
                 .next_poll(start, full_deadline)
                 .saturating_duration_since(clock())
         };
-        if !wait(delay) {
+        if !wait(outage.next_delay(clock(), delay)) {
             return;
         }
     }
@@ -245,30 +282,27 @@ fn deliver(
     let mut rejected = Vec::new();
     let mut outage = None;
     for outgoing in rx {
-        let (kind, text) = match &outgoing {
-            Outgoing::Sms(item) => {
-                if shared.config.filters.excludes(&item.sender) {
-                    shared.depth.fetch_sub(1, Ordering::Relaxed);
-                    continue;
-                }
-                ("sms", &item.text)
-            }
-            Outgoing::Notice { kind, text } => (*kind, text),
-        };
+        if let Outgoing::Sms(item) = &outgoing
+            && shared.config.filters.excludes(&item.sender)
+        {
+            shared.depth.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
         let mut attempt = 0u32;
         let mut last_failure = None;
-        loop {
+        while let Some((kind, result)) = outgoing.attempt(&format, &mut send) {
             attempt = attempt.saturating_add(1);
-            match send(text) {
+            match result {
                 result @ (Ok(()) | Err(DeliveryError::RequestRejected)) => {
                     let confirmed = clock();
                     let depth = match &outgoing {
                         Outgoing::Sms(_) => shared.depth.fetch_sub(1, Ordering::Relaxed) - 1,
-                        Outgoing::Notice { .. } => shared.depth.load(Ordering::Relaxed),
+                        _ => shared.depth.load(Ordering::Relaxed),
                     };
                     let recovery = outage
                         .take()
                         .map(|start| (confirmed.duration_since(start), Timestamp::now()));
+                    let is_report = matches!(outgoing, Outgoing::Outage(_));
                     if result.is_ok() {
                         let mut event = json!({
                             "event": "delivery", "type": kind, "result": "ok", "attempt": attempt
@@ -305,6 +339,18 @@ fn deliver(
                         }
                     }
                     if let Some((duration, at)) = recovery {
+                        if is_report {
+                            // Повтор служебной отправки уже сообщает актуальный исход инцидента.
+                            shared.log(
+                                "info",
+                                json!({
+                                    "event":"recovery", "component":"delivery", "type":kind,
+                                    "duration_ms":duration.as_millis(), "queue_depth":depth,
+                                    "result": if result.is_ok() { "ok" } else { "rejected" }
+                                }),
+                            );
+                            break;
+                        }
                         let summary = format!(
                             "Доставка SMS восстановлена. {}\nДлительность сбоя: {} с.",
                             format.time(at),
@@ -493,6 +539,7 @@ mod poll_tests {
     use super::*;
     use std::cell::Cell;
 
+    const STATUS: &str = "404 Not Found\n";
     const SESSION: &str =
         "<response><SesInfo>MARK_session</SesInfo><TokInfo>MARK_token</TokInfo></response>";
 
@@ -519,6 +566,7 @@ mod poll_tests {
         let result = modem::simulate(responses, |url| {
             let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
             config.polling.fast_interval_secs = 60;
+            config.monitoring.outage_alert_delay_secs = 300;
             let shared = Shared {
                 config,
                 depth: AtomicUsize::new(0),
@@ -537,6 +585,7 @@ mod poll_tests {
                 tx,
                 client,
                 || clock.get(),
+                Timestamp::now,
                 |delay| {
                     observations.push((delay, shared.depth.load(Ordering::Relaxed)));
                     clock.set(clock.get() + delay);
@@ -546,7 +595,9 @@ mod poll_tests {
             rx.into_iter()
                 .map(|item| match item {
                     Outgoing::Sms(sms) => sms,
-                    Outgoing::Notice { .. } => panic!("неожиданное уведомление"),
+                    Outgoing::Notice { .. } | Outgoing::Outage(_) => {
+                        panic!("неожиданное уведомление")
+                    }
                 })
                 .collect()
         });
@@ -567,15 +618,18 @@ mod poll_tests {
                 SESSION,
                 &count(1),
                 &initial,
+                STATUS,
                 &latest,
                 &count(2),
                 &changed,
+                STATUS,
                 &latest,
                 &count(2),
+                STATUS,
             ],
             &[1, 3, 3],
         );
-        let (restarted, _) = run(&[SESSION, &count(2), &changed], &[1]);
+        let (restarted, _) = run(&[SESSION, &count(2), &changed, STATUS], &[1]);
         for (items, expected) in [
             (pending, vec!["item-1", "item-1", "item-2", "item-3"]),
             (restarted, vec!["item-3"]),
@@ -627,29 +681,38 @@ mod poll_tests {
                 SESSION,
                 &count(1),
                 &old,
+                STATUS,
                 &old,
                 &count(1),
+                STATUS,
                 &head,
                 &count(2),
                 &caught,
+                STATUS,
                 &head,
                 &count(2),
+                STATUS,
                 &head,
                 &count(2),
+                STATUS,
                 &count(3),
                 &full,
+                STATUS,
             ],
             &[0, 0, 1, 1, 1, 2],
         );
-        assert_eq!(requests.len(), 14);
-        for i in [3, 5, 8, 10] {
+        assert_eq!(requests.len(), 20);
+        for i in [3, 6, 10, 13, 16, 19] {
+            assert!(requests[i].line.contains("monitoring/status"));
+        }
+        for i in [4, 7, 11, 14] {
             assert!(requests[i].body.contains("<ReadCount>1</ReadCount>"));
         }
-        for i in [1, 4, 6, 9, 11, 12] {
+        for i in [1, 5, 8, 12, 15, 17] {
             assert!(requests[i].line.contains("sms-count"));
         }
-        assert!(requests[13].body.contains("<ReadCount>50</ReadCount>"));
-        assert!(requests[13].headers.contains("MARK_next11"));
+        assert!(requests[18].body.contains("<ReadCount>50</ReadCount>"));
+        assert!(requests[18].headers.contains("MARK_next15"));
         assert!(items[0].text.ends_with("item-2"));
         assert!(items[1].text.ends_with("item-3"));
     }
@@ -666,6 +729,7 @@ mod poll_tests {
                 SESSION,
                 &count(2),
                 &known,
+                STATUS,
                 &head,
                 &count(52),
                 &first,
@@ -683,16 +747,17 @@ mod poll_tests {
                 "STALL",
                 &count(3),
                 &recovered,
+                STATUS,
             ],
             &[1, 1, 1, 1, 1, 2],
         );
-        assert_eq!(requests.len(), 20);
-        assert!(requests[3].body.contains("<ReadCount>1</ReadCount>"));
-        for i in [6, 10, 13, 17] {
+        assert_eq!(requests.len(), 22);
+        assert!(requests[4].body.contains("<ReadCount>1</ReadCount>"));
+        for i in [7, 11, 14, 18] {
             assert!(requests[i].body.contains("<PageIndex>2</PageIndex>"));
         }
-        assert!(requests[7].body.contains("<PageIndex>1</PageIndex>"));
-        assert!(requests[14].line.contains("SesTokInfo"));
+        assert!(requests[8].body.contains("<PageIndex>1</PageIndex>"));
+        assert!(requests[15].line.contains("SesTokInfo"));
         assert_eq!(items.len(), 2);
         assert!(items[0].text.ends_with("item-1"));
         assert!(items[1].text.ends_with("item-52"));
@@ -704,7 +769,15 @@ mod poll_tests {
         let short = page(&[sms(2, 0)]);
         let valid = page(&[sms(2, 1), sms(1, 0)]);
         let (items, requests) = run(
-            &[SESSION, &count(52), &first, &short, &count(2), &valid],
+            &[
+                SESSION,
+                &count(52),
+                &first,
+                &short,
+                &count(2),
+                &valid,
+                STATUS,
+            ],
             &[0, 1],
         );
         assert!(requests[4].line.contains("sms-count"));
@@ -730,7 +803,15 @@ mod poll_tests {
             let first = page(&rows[..50]);
             let second = page(&rows[50..]);
             let (items, _) = run(
-                &[SESSION, &count(51), &first, &second, &first, &second],
+                &[
+                    SESSION,
+                    &count(51),
+                    &first,
+                    &second,
+                    &first,
+                    &second,
+                    STATUS,
+                ],
                 &[51],
             );
             let mut expected: Vec<_> = (1..=51).collect();
@@ -744,3 +825,7 @@ mod poll_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "outage_tests.rs"]
+mod outage_tests;
