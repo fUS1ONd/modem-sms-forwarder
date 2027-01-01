@@ -87,6 +87,10 @@ impl Drop for Service {
 }
 
 fn modem(listener: &TcpListener, route: &str, response: &str) {
+    modem_page(listener, route, 1, response)
+}
+
+fn modem_page(listener: &TcpListener, route: &str, index: usize, response: &str) {
     let deadline = Instant::now() + TIMEOUT;
     let mut stream = loop {
         match listener.accept() {
@@ -106,7 +110,7 @@ fn modem(listener: &TcpListener, route: &str, response: &str) {
         count => {
             assert_eq!(req.request_line, "POST /api/sms/sms-list HTTP/1.1");
             assert!(req.body.contains(&format!(
-                "<PageIndex>1</PageIndex><ReadCount>{count}</ReadCount>"
+                "<PageIndex>{index}</PageIndex><ReadCount>{count}</ReadCount>"
             )));
             assert!(req.body.contains("<BoxType>1</BoxType><SortType>0</SortType><Ascending>0</Ascending><UnreadPreferred>0</UnreadPreferred>"));
         }
@@ -150,23 +154,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
         expected_auth: None,
         reject_auth: false,
     });
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let config = include_str!("../../config.example.toml")
-        .replace("modem.invalid", &listener.local_addr().unwrap().to_string())
-        .replace("proxy.invalid:1080", &format!("127.0.0.1:{proxy}"))
-        .replace("chat_id = 42", &format!("chat_id = {TEST_CHAT_ID}"))
-        .replace(
-            "excluded_senders = []",
-            "excluded_senders = ['MARKER_SPAM']",
-        );
-    fs::write(dir.path().join("config.toml"), config).unwrap();
-    fs::write(dir.path().join("ca.pem"), tls.ca_pem).unwrap();
-    let keys = dir.path().join("keys");
-    fs::write(&keys, format!("TELEGRAM_BOT_TOKEN={TEST_TOKEN}")).unwrap();
-    fs::set_permissions(keys, fs::Permissions::from_mode(0o600)).unwrap();
-
+    let (listener, dir) = workspace(proxy, &tls.ca_pem, "Europe/Moscow");
     let session = || {
         modem(
             &listener,
@@ -220,6 +208,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
 
     items[0] = sms(8, 0, "a", "during");
     latest(&items[0]);
+    count();
     let appeared = Instant::now();
     items.rotate_right(1);
     items[0] = sms(5, 1, "a", "fast");
@@ -279,4 +268,168 @@ fn one_page_forwarding_through_proxy_survives_restart() {
             "first", "second", "during", "fast", "changed", "same", "same", "read", "same"
         ]
     );
+}
+
+fn workspace(proxy: u16, ca: &str, zone: &str) -> (TcpListener, tempfile::TempDir) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = include_str!("../../config.example.toml")
+        .replace("modem.invalid", &listener.local_addr().unwrap().to_string())
+        .replace("proxy.invalid:1080", &format!("127.0.0.1:{proxy}"))
+        .replace("chat_id = 42", &format!("chat_id = {TEST_CHAT_ID}"))
+        .replace(
+            "excluded_senders = []",
+            "excluded_senders = ['MARKER_SPAM']",
+        );
+    fs::write(
+        dir.path().join("config.toml"),
+        config.replace("Europe/Moscow", zone),
+    )
+    .unwrap();
+    fs::write(dir.path().join("ca.pem"), ca).unwrap();
+    let keys = dir.path().join("keys");
+    fs::write(&keys, format!("TELEGRAM_BOT_TOKEN={TEST_TOKEN}")).unwrap();
+    fs::set_permissions(keys, fs::Permissions::from_mode(0o600)).unwrap();
+
+    (listener, dir)
+}
+
+#[test]
+fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
+    let tls = tls_fixture("api.telegram.org");
+    let (port, tg_stop, tg_handle) = spawn_telegram_with_gate(
+        tls.server_config,
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        },
+        None,
+    );
+    let (proxy, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
+        target_port: port,
+        expected_auth: None,
+        reject_auth: false,
+    });
+    let (listener, dir) = workspace(proxy, &tls.ca_pem, "Asia/Tokyo");
+    let service = Service::start(dir.path());
+    modem(
+        &listener,
+        "session",
+        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
+    );
+    let counts = |used, max, sim, unread, capacity| {
+        modem(
+            &listener,
+            "count",
+            &format!(
+                "<response><LocalInbox>{used}</LocalInbox><LocalMax>{max}</LocalMax><SimInbox>{sim}</SimInbox><SimUnread>{unread}</SimUnread><SimMax>{capacity}</SimMax></response>"
+            ),
+        );
+    };
+    counts(89, "100", "8", "1", "10");
+    let mut rows: Vec<_> = (1..=89).rev().map(|i| sms(i, 0, "spam", "skip")).collect();
+    rows[88] = sms(1, 0, "a", "first");
+    for _ in 0..2 {
+        modem(&listener, "50", &page(&rows[..50]));
+        modem_page(&listener, "50", 2, &page(&rows[50..]));
+    }
+    assert_eq!(service.event("sync")["excluded"], 88);
+    service.delivered();
+    let latest = || modem(&listener, "1", &page(&rows[..1]));
+    let poll = |used, max, sim, unread, capacity| {
+        latest();
+        counts(used, max, sim, unread, capacity);
+    };
+    let transition = |component: &str, threshold: u8, reached: bool| {
+        let event = service.event("memory");
+        assert_eq!(event["component"], component);
+        assert_eq!(event["threshold"], threshold);
+        assert_eq!(event["reached"], reached);
+    };
+    let sent = |kind: &str| {
+        let event = service.event("delivery");
+        assert_eq!(event["type"], kind);
+        assert_eq!(event["result"], "ok");
+    };
+    poll(90, "100", "8", "1", "10");
+    transition("local", 90, true);
+    sent("memory");
+    poll(99, "100", "8", "1", "10");
+    poll(100, "100", "8", "1", "10");
+    transition("local", 100, true);
+    sent("memory");
+    poll(100, "100", "8", "1", "10");
+    poll(1, "0", "bad", "-1", "0");
+    latest();
+    modem(
+        &listener,
+        "count",
+        "<response><LocalInbox>1</LocalInbox><LocalMax>bad</LocalMax></response>",
+    );
+    poll(8, "9", "8", "1", "10");
+    transition("local", 90, false);
+    transition("local", 100, false);
+    poll(10, "11", "8", "1", "10");
+    transition("local", 90, true);
+    sent("memory");
+    poll(10, "11", "8", "2", "10");
+    service.event("sim_growth");
+    sent("sim_growth");
+    poll(10, "11", "9", "2", "10");
+    service.event("sim_growth");
+    transition("sim", 90, true);
+    sent("sim_growth");
+    sent("memory");
+    poll(10, "11", "10", "3", "10");
+    service.event("sim_growth");
+    transition("sim", 100, true);
+    sent("sim_growth");
+    sent("memory");
+    let mut changed = vec![sms(90, 0, "a", "second")];
+    modem(&listener, "1", &page(&changed));
+    counts(11, "12", "10", "3", "10");
+    changed.extend_from_slice(&rows[..10]);
+    modem(&listener, "50", &page(&changed));
+    assert_eq!(service.event("sync")["new"], 1);
+    service.delivered();
+    service.stop();
+    proxy_stop.store(true, Ordering::Release);
+    tg_stop.store(true, Ordering::Release);
+    let routes = proxy_handle.join().unwrap();
+    let requests = tg_handle.join().unwrap();
+    assert_eq!(routes.len(), 10);
+    assert!(
+        routes
+            .iter()
+            .all(|r| r.domain.as_deref() == Some("api.telegram.org") && r.port == Some(443))
+    );
+    let expected = [
+        "Память модема: 90%",
+        "Память модема: 100%",
+        "Память модема: 90%",
+        "Новые SMS в памяти SIM",
+        "Новые SMS в памяти SIM",
+        "Память SIM: 90%",
+        "Новые SMS в памяти SIM",
+        "Память SIM: 100%",
+    ];
+    assert_eq!(requests.len(), expected.len() + 2);
+    for (request, body) in [(&requests[0], "first"), (&requests[9], "second")] {
+        let payload: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(payload["chat_id"], TEST_CHAT_ID);
+        assert!(
+            payload["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("\n\nMARKER_{body}"))
+        );
+    }
+    for (req, prefix) in requests[1..9].iter().zip(expected) {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["chat_id"], TEST_CHAT_ID);
+        let text = body["text"].as_str().unwrap();
+        assert!(text.starts_with(prefix) && text.ends_with("Asia/Tokyo"));
+        assert!(!text.contains("MARKER"));
+    }
 }

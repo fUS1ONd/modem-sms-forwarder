@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum Outgoing {
+    Sms(Notification),
+    Notice { kind: &'static str, text: String },
+}
+
 struct Shared {
     config: Config,
     depth: AtomicUsize,
@@ -87,7 +92,7 @@ impl crate::Polling {
 
 fn poll(
     shared: &Shared,
-    tx: mpsc::Sender<Notification>,
+    tx: mpsc::Sender<Outgoing>,
     mut modem: hilink::Client<'_>,
     clock: impl Fn() -> Instant,
     mut wait: impl FnMut(Duration) -> bool,
@@ -98,6 +103,7 @@ fn poll(
     };
     let mut full_deadline = clock();
     let mut inbox = Inbox::default();
+    let mut memory = crate::memory::Monitor::default();
     let mut failures = 0u64;
     let mut last_error = None;
     loop {
@@ -105,25 +111,25 @@ fn poll(
         let mut scan = hilink::Scan::default();
         let initial = !inbox.initialized;
         let full = initial || failures > 0 || start >= full_deadline;
-        let result = if full {
-            modem
-                .snapshot(&mut scan, None)
-                .map(|page| Some((page, Timestamp::now(), clock())))
-        } else {
-            modem.latest().and_then(|latest| {
-                if !inbox.changed(latest.as_ref()) {
-                    return Ok(None);
-                }
-                let now = Timestamp::now();
-                let detected = clock();
-                modem
-                    .snapshot(&mut scan, inbox.latest())
-                    .map(|page| Some((page, now, detected)))
-            })
-        };
+        let result = (|| {
+            let changed = full || inbox.changed(modem.latest()?.as_ref());
+            let detected = (Timestamp::now(), clock());
+            let counts = modem.counts()?;
+            if !changed {
+                return Ok((counts, None));
+            }
+            let boundary = if full { None } else { inbox.latest() };
+            let page = modem.snapshot(counts.local, &mut scan, boundary)?;
+            let (now, detected) = if full {
+                (Timestamp::now(), clock())
+            } else {
+                detected
+            };
+            Ok::<_, hilink::Error>((counts, Some((page, now, detected))))
+        })();
         let duration = clock().duration_since(start).as_millis();
-        match result {
-            Ok(Some((page, now, detected))) => {
+        let counts = match result {
+            Ok((counts, Some((page, now, detected)))) => {
                 if full {
                     full_deadline = config.polling.full_deadline(start);
                 }
@@ -143,15 +149,19 @@ fn poll(
                 failures = 0;
                 last_error = None;
                 for item in batch.pending {
-                    if tx.send(item).is_err() {
+                    if tx.send(Outgoing::Sms(item)).is_err() {
                         return;
                     }
                 }
+                Some(counts)
             }
-            Ok(None) => shared.log(
-                "debug",
-                json!({"event": "poll", "result": "unchanged", "duration_ms": duration}),
-            ),
+            Ok((counts, None)) => {
+                shared.log(
+                    "debug",
+                    json!({"event": "poll", "result": "unchanged", "duration_ms": duration}),
+                );
+                Some(counts)
+            }
             Err(error) => {
                 failures = failures.saturating_add(1);
                 if last_error != Some(error.code()) || failures.is_power_of_two() {
@@ -165,6 +175,19 @@ fn poll(
                     );
                 }
                 last_error = Some(error.code());
+                None
+            }
+        };
+        if let Some(counts) = counts {
+            let now = Timestamp::now();
+            let notices = memory.observe(counts, &config.monitoring, |event| {
+                shared.log("info", event)
+            });
+            for (kind, message) in notices {
+                let text = format!("{message}\n{}", format.time(now));
+                if tx.send(Outgoing::Notice { kind, text }).is_err() {
+                    return;
+                }
             }
         }
         let delay = if failures > 0 {
@@ -188,7 +211,7 @@ fn notice(
     text: &str,
     mut event: Value,
 ) {
-    // Служебная отправка не открывает новый инцидент, но лимит действует и для следующей SMS.
+    // Сводка и предупреждение об отклонении не открывают новый инцидент, но лимит действует и для следующей SMS.
     let result = send(text);
     event["attempt"] = 1.into();
     event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
@@ -210,7 +233,7 @@ fn notice(
 
 fn deliver(
     shared: &Shared,
-    rx: mpsc::Receiver<Notification>,
+    rx: mpsc::Receiver<Outgoing>,
     mut send: impl FnMut(&str) -> Result<(), DeliveryError>,
     clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -221,54 +244,65 @@ fn deliver(
     // Храним отклонённые SMS отдельно до остановки, чтобы они не блокировали очередь и не попали на диск.
     let mut rejected = Vec::new();
     let mut outage = None;
-    for item in rx {
-        if shared.config.filters.excludes(&item.sender) {
-            shared.depth.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
+    for outgoing in rx {
+        let (kind, text) = match &outgoing {
+            Outgoing::Sms(item) => {
+                if shared.config.filters.excludes(&item.sender) {
+                    shared.depth.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                ("sms", &item.text)
+            }
+            Outgoing::Notice { kind, text } => (*kind, text),
+        };
         let mut attempt = 0u32;
         let mut last_failure = None;
         loop {
             attempt = attempt.saturating_add(1);
-            match send(&item.text) {
+            match send(text) {
                 result @ (Ok(()) | Err(DeliveryError::RequestRejected)) => {
                     let confirmed = clock();
-                    let depth = shared.depth.fetch_sub(1, Ordering::Relaxed) - 1;
+                    let depth = match &outgoing {
+                        Outgoing::Sms(_) => shared.depth.fetch_sub(1, Ordering::Relaxed) - 1,
+                        Outgoing::Notice { .. } => shared.depth.load(Ordering::Relaxed),
+                    };
                     let recovery = outage
                         .take()
                         .map(|start| (confirmed.duration_since(start), Timestamp::now()));
                     if result.is_ok() {
-                        let latency = confirmed.duration_since(item.detected);
-                        drop(item);
-                        shared.log(
-                            "info",
-                            json!({
-                                "event": "delivery", "type": "sms", "result": "ok",
-                                "attempt": attempt, "delivery_latency_ms": latency.as_millis()
-                            }),
-                        );
+                        let mut event = json!({
+                            "event": "delivery", "type": kind, "result": "ok", "attempt": attempt
+                        });
+                        if let Outgoing::Sms(item) = &outgoing {
+                            event["delivery_latency_ms"] =
+                                json!(confirmed.duration_since(item.detected).as_millis());
+                        }
+                        drop(outgoing);
+                        shared.log("info", event);
                     } else {
-                        shared.log(
-                            "error",
-                            json!({
-                                "event": "delivery", "type": "sms", "result": "rejected",
-                                "attempt": attempt, "error": DeliveryError::RequestRejected.code()
-                            }),
-                        );
-                        rejected.push(item);
-                        let warning = format!(
-                            "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
-                            format.time(Timestamp::now())
-                        );
-                        notice(
-                            shared,
-                            &mut send,
-                            &mut sleep,
-                            &warning,
-                            json!({
-                                "event":"delivery", "type":"rejection_warning"
-                            }),
-                        );
+                        let event = json!({
+                            "event": "delivery", "type": kind, "result": "rejected",
+                            "attempt": attempt, "error": DeliveryError::RequestRejected.code()
+                        });
+                        if let Outgoing::Sms(item) = outgoing {
+                            shared.log("error", event);
+                            rejected.push(item);
+                            let warning = format!(
+                                "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
+                                format.time(Timestamp::now())
+                            );
+                            notice(
+                                shared,
+                                &mut send,
+                                &mut sleep,
+                                &warning,
+                                json!({
+                                    "event":"delivery", "type":"rejection_warning"
+                                }),
+                            );
+                        } else {
+                            shared.log("warn", event);
+                        }
                     }
                     if let Some((duration, at)) = recovery {
                         let summary = format!(
@@ -304,7 +338,7 @@ fn deliver(
                         shared.log(
                             "warn",
                             json!({
-                                "event": "delivery", "type": "sms", "result": "error",
+                                "event": "delivery", "type": kind, "result": "error",
                                 "attempt": attempt, "error": error.code(),
                                 "duration_ms":failed.duration_since(start).as_millis(),
                                 "retry_delay_ms": delay.saturating_mul(1000)
@@ -340,6 +374,45 @@ mod tests {
     }
 
     #[test]
+    fn rejected_notice_closes_outage_without_recursive_warning() {
+        let shared = Shared {
+            config: Config::parse(include_str!("../config.example.toml")).unwrap(),
+            depth: AtomicUsize::new(0),
+        };
+        let (tx, rx) = mpsc::channel();
+        for text in ["first", "second"] {
+            tx.send(Outgoing::Notice {
+                kind: "memory",
+                text: text.into(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let now = std::cell::Cell::new(Instant::now());
+        let mut sent = Vec::new();
+        deliver(
+            &shared,
+            rx,
+            |text| {
+                sent.push(text.to_owned());
+                match sent.len() {
+                    1 => Err(DeliveryError::ChannelUnavailable),
+                    2 => Err(DeliveryError::ResponseLost),
+                    3 => Err(DeliveryError::RequestRejected),
+                    _ => Ok(()),
+                }
+            },
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+        );
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[..3], ["first"; 3]);
+        assert!(sent[3].contains("восстановлена") && sent[3].contains("3 с."));
+        assert_eq!(sent[4], "second");
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn retries_hold_the_head_and_obey_rate_limit_while_queue_grows() {
         let config = Config::parse(include_str!("../config.example.toml")).unwrap();
         let mut inbox = Inbox::default();
@@ -370,7 +443,7 @@ mod tests {
             .excluded_senders
             .push("EXCLUDED".into());
         let (tx, rx) = mpsc::channel();
-        tx.send(batch.next().unwrap()).unwrap();
+        tx.send(Outgoing::Sms(batch.next().unwrap())).unwrap();
         let mut tx = Some(tx);
         let mut attempts = Vec::new();
         let mut waits = Vec::new();
@@ -398,7 +471,7 @@ mod tests {
                 if let Some(tx) = tx.take() {
                     shared.depth.fetch_add(2, Ordering::Relaxed);
                     for item in batch.by_ref() {
-                        tx.send(item).unwrap();
+                        tx.send(Outgoing::Sms(item)).unwrap();
                     }
                 }
             },
@@ -470,7 +543,12 @@ mod poll_tests {
                     observations.len() < depths.len()
                 },
             );
-            rx.into_iter().collect()
+            rx.into_iter()
+                .map(|item| match item {
+                    Outgoing::Sms(sms) => sms,
+                    Outgoing::Notice { .. } => panic!("неожиданное уведомление"),
+                })
+                .collect()
         });
         assert_eq!(observations.len(), depths.len());
         for (observed, depth) in observations.into_iter().zip(depths) {
@@ -493,6 +571,7 @@ mod poll_tests {
                 &count(2),
                 &changed,
                 &latest,
+                &count(2),
             ],
             &[1, 3, 3],
         );
@@ -509,7 +588,7 @@ mod poll_tests {
             let clock = Cell::new(items.last().unwrap().detected);
             let retry = items.len() > 1;
             for item in items {
-                tx.send(item).unwrap();
+                tx.send(Outgoing::Sms(item)).unwrap();
             }
             drop(tx);
             let mut messages = Vec::new();
@@ -549,23 +628,28 @@ mod poll_tests {
                 &count(1),
                 &old,
                 &old,
+                &count(1),
                 &head,
                 &count(2),
                 &caught,
                 &head,
+                &count(2),
                 &head,
+                &count(2),
                 &count(3),
                 &full,
             ],
             &[0, 0, 1, 1, 1, 2],
         );
-        assert_eq!(requests.len(), 11);
-        for i in [3, 4, 7, 8] {
+        assert_eq!(requests.len(), 14);
+        for i in [3, 5, 8, 10] {
             assert!(requests[i].body.contains("<ReadCount>1</ReadCount>"));
         }
-        assert!(requests[9].line.contains("sms-count"));
-        assert!(requests[10].body.contains("<ReadCount>50</ReadCount>"));
-        assert!(requests[10].headers.contains("MARK_next9"));
+        for i in [1, 4, 6, 9, 11, 12] {
+            assert!(requests[i].line.contains("sms-count"));
+        }
+        assert!(requests[13].body.contains("<ReadCount>50</ReadCount>"));
+        assert!(requests[13].headers.contains("MARK_next11"));
         assert!(items[0].text.ends_with("item-2"));
         assert!(items[1].text.ends_with("item-3"));
     }
