@@ -1,0 +1,31 @@
+name: Проверка заголовков PR и коммитов
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  titles:
+    name: Заголовки PR и новых коммитов
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Запустить автотесты проверки заголовков
+        run: |
+          python3 scripts/test-check-commit-titles.py
+          python3 scripts/test-check-commit-titles-edge-cases.py
+      - name: Проверить заголовок PR
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check-commit-titles.py --pr-title-env PR_TITLE
+      - name: Проверить новые обычные коммиты
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check-commit-titles.py --commit-range "${BASE_SHA}..${HEAD_SHA}"
