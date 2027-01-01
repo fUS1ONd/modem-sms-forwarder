@@ -327,6 +327,10 @@ fn modem_session(listener: &TcpListener) {
     );
 }
 
+fn modem_status(listener: &TcpListener) {
+    respond_modem(accept_modem(listener, "status"), "<response/>");
+}
+
 fn modem_count(listener: &TcpListener, total: usize) {
     let stream = accept_modem(listener, "count");
     respond_modem(
@@ -386,6 +390,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
     let first = sms_xml(1, 0, "a", "too_long");
     modem_count(&listener, 1);
     modem_list(&listener, std::slice::from_ref(&first));
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 1);
 
     let err = service.event("delivery");
@@ -393,6 +398,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
 
     modem_list(&listener, std::slice::from_ref(&first));
     modem_count(&listener, 1);
+    modem_status(&listener);
 
     let rejected = service.event("delivery");
     assert_eq!(rejected["result"], "rejected");
@@ -404,6 +410,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
     for _ in 0..2 {
         modem_list(&listener, std::slice::from_ref(&first));
         modem_count(&listener, 1);
+        modem_status(&listener);
     }
 
     let second = sms_xml(2, 0, "a", "later_ok");
@@ -411,6 +418,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
     modem_list(&listener, std::slice::from_ref(&second));
     modem_count(&listener, 2);
     modem_list(&listener, &rows);
+    modem_status(&listener);
 
     let mut events_after_second = Vec::new();
     let mut saw_second_ok = false;

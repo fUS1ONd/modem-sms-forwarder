@@ -43,6 +43,12 @@ pub(crate) struct Client<'a> {
     token: String,
 }
 
+#[derive(Default)]
+pub(crate) struct Status {
+    pub sim: Option<u32>,
+    pub service: Option<u32>,
+}
+
 pub(crate) struct Counts {
     pub local: u32,
     pub local_unread: Option<u32>,
@@ -202,6 +208,19 @@ impl<'a> Client<'a> {
                 sim_unread: number(root, "SimUnread").ok(),
                 sim_max: number(root, "SimMax").ok(),
             })
+        })
+    }
+
+    pub(crate) fn status(&mut self) -> Result<Status> {
+        self.request(STATUS, None, |root| {
+            Ok(Status {
+                sim: number(root, "SimStatus").ok(),
+                service: number(root, "ServiceStatus").ok(),
+            })
+        })
+        .or_else(|error| match error {
+            Error::Unsupported => Ok(Status::default()),
+            _ => Err(error),
         })
     }
 
@@ -406,17 +425,9 @@ fn diagnose(
     let sim_max = optional(counts.sim_max);
     let latest = client.list(1, 1, |_| Ok(()))?.len();
     let page = client.list(1, PAGE_SIZE as u32, |_| Ok(()))?.len();
-    let (sim_status, service_status) = client
-        .request(STATUS, None, |root| {
-            Ok((
-                optional(number(root, "SimStatus").ok()),
-                optional(number(root, "ServiceStatus").ok()),
-            ))
-        })
-        .or_else(|e| match e {
-            Error::Unsupported => Ok(("unknown".to_owned(), "unknown".to_owned())),
-            _ => Err(e),
-        })?;
+    let status = client.status()?;
+    let sim_status = optional(status.sim);
+    let service_status = optional(status.service);
     Ok(format!(
         "local_inbox={inbox} local_unread={unread} local_max={max} sim_inbox={sim} sim_unread={sim_unread} sim_max={sim_max} latest={latest} page={page} sim_status={sim_status} service_status={service_status}"
     ))

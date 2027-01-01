@@ -106,6 +106,7 @@ fn modem_page(listener: &TcpListener, route: &str, index: usize, response: &str)
     let (_, req) = read_http_request(&stream).unwrap();
     match route {
         "session" => assert_eq!(req.request_line, "GET /api/webserver/SesTokInfo HTTP/1.1"),
+        "status" => assert_eq!(req.request_line, "GET /api/monitoring/status HTTP/1.1"),
         "count" => assert_eq!(req.request_line, "GET /api/sms/sms-count HTTP/1.1"),
         count => {
             assert_eq!(req.request_line, "POST /api/sms/sms-list HTTP/1.1");
@@ -180,6 +181,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
     let failed = service.event("sync");
     assert_eq!(failed["result"], "error");
     assert_eq!(failed["queue_depth"], 0);
+    assert_eq!(service.event("state")["state"], "invalid_response");
     let mut items = [
         sms(4, 1, "a", "read"),
         sms(3, 0, "spam", "skip"),
@@ -187,16 +189,19 @@ fn one_page_forwarding_through_proxy_survives_restart() {
         sms(1, 0, "a", "first"),
     ];
     full(&items);
+    modem(&listener, "status", "<response/>");
     let sync = service.event("sync");
     assert_eq!(sync["excluded"], 1);
     assert_eq!(sync["records"], 4);
     assert_eq!(sync["queue_depth"], 2);
+    assert_eq!(service.event("state")["state"], "healthy");
     assert!(sync["duration_ms"].is_number());
     // Telegram ещё не подтвердил первую SMS. Опрос должен пополнить очередь.
     items[0] = sms(8, 1, "a", "during");
     items[1] = sms(10, 0, "spam", "also_skip");
     latest(&items[0]);
     full(&items);
+    modem(&listener, "status", "<response/>");
     let sync = service.event("sync");
     assert_eq!(sync["queue_depth"], 3);
     assert_eq!(sync["excluded"], 1);
@@ -209,11 +214,13 @@ fn one_page_forwarding_through_proxy_survives_restart() {
     items[0] = sms(8, 0, "a", "during");
     latest(&items[0]);
     count();
+    modem(&listener, "status", "<response/>");
     let appeared = Instant::now();
     items.rotate_right(1);
     items[0] = sms(5, 1, "a", "fast");
     latest(&items[0]);
     full(&items);
+    modem(&listener, "status", "<response/>");
     assert_eq!(service.event("sync")["new"], 1);
     service.delivered();
     let elapsed = appeared.elapsed();
@@ -228,6 +235,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
     ];
     latest(&items[0]);
     full(&items);
+    modem(&listener, "status", "<response/>");
     assert_eq!(service.event("sync")["queue_depth"], 3);
     for _ in 0..3 {
         service.delivered();
@@ -237,6 +245,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
     let service = Service::start(dir.path());
     session();
     full(&items);
+    modem(&listener, "status", "<response/>");
     assert_eq!(service.event("sync")["queue_depth"], 2);
     service.delivered();
     service.delivered();
@@ -334,12 +343,14 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         modem(&listener, "50", &page(&rows[..50]));
         modem_page(&listener, "50", 2, &page(&rows[50..]));
     }
+    modem(&listener, "status", "<response/>");
     assert_eq!(service.event("sync")["excluded"], 88);
     service.delivered();
     let latest = || modem(&listener, "1", &page(&rows[..1]));
     let poll = |used, max, sim, unread, capacity| {
         latest();
         counts(used, max, sim, unread, capacity);
+        modem(&listener, "status", "<response/>");
     };
     let transition = |component: &str, threshold: u8, reached: bool| {
         let event = service.event("memory");
@@ -367,6 +378,7 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         "count",
         "<response><LocalInbox>1</LocalInbox><LocalMax>bad</LocalMax></response>",
     );
+    modem(&listener, "status", "<response/>");
     poll(8, "9", "8", "1", "10");
     transition("local", 90, false);
     transition("local", 100, false);
@@ -391,6 +403,7 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
     counts(11, "12", "10", "3", "10");
     changed.extend_from_slice(&rows[..10]);
     modem(&listener, "50", &page(&changed));
+    modem(&listener, "status", "<response/>");
     assert_eq!(service.event("sync")["new"], 1);
     service.delivered();
     service.stop();
@@ -431,5 +444,90 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         let text = body["text"].as_str().unwrap();
         assert!(text.starts_with(prefix) && text.ends_with("Asia/Tokyo"));
         assert!(!text.contains("MARKER"));
+    }
+}
+
+#[test]
+fn sim_transitions_are_logged_and_reported_through_socks() {
+    let tls = tls_fixture("api.telegram.org");
+    let (port, tg_stop, tg_handle) = spawn_telegram_with_gate(
+        tls.server_config,
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        },
+        None,
+    );
+    let (proxy, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
+        target_port: port,
+        expected_auth: None,
+        reject_auth: false,
+    });
+    let (listener, dir) = workspace(proxy, &tls.ca_pem, "UTC");
+    let path = dir.path().join("config.toml");
+    let config = fs::read_to_string(&path).unwrap().replace(
+        "outage_alert_delay_secs = 120",
+        "outage_alert_delay_secs = 1",
+    );
+    fs::write(path, config).unwrap();
+    let service = Service::start(dir.path());
+    modem(
+        &listener,
+        "session",
+        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
+    );
+    let count = || {
+        modem(
+            &listener,
+            "count",
+            "<response><LocalInbox>0</LocalInbox></response>",
+        )
+    };
+    let fault = "<response><SimStatus>0</SimStatus><Extra>MARKER_raw</Extra></response>";
+    count();
+    modem(&listener, "50", &page(&[]));
+    assert_eq!(service.event("sync")["result"], "ok");
+    modem(&listener, "status", fault);
+    let start = service.event("state");
+    assert_eq!(start["component"], "sim");
+    assert_eq!(start["previous"], "healthy");
+    assert_eq!(start["state"], "sim_unavailable");
+    assert!(start["started_at"].is_string());
+    assert_eq!(start["duration_ms"], 0);
+    let poll = |status| {
+        modem(&listener, "1", &page(&[]));
+        count();
+        modem(&listener, "status", status);
+    };
+    assert!(matches!(
+        service.events.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    poll(fault);
+    assert_eq!(service.event("delivery")["type"], "outage_warning");
+    poll("<response><SimStatus>1</SimStatus></response>");
+    let end = service.event("state");
+    assert_eq!(end["component"], "sim");
+    assert_eq!(end["previous"], "sim_unavailable");
+    assert_eq!(end["state"], "healthy");
+    assert_eq!(end["started_at"], start["started_at"]);
+    assert!(end["duration_ms"].as_u64().unwrap() >= 1000);
+    assert_eq!(service.event("delivery")["type"], "outage_recovery");
+    service.stop();
+    proxy_stop.store(true, Ordering::Release);
+    tg_stop.store(true, Ordering::Release);
+    let routes = proxy_handle.join().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert!(
+        routes
+            .iter()
+            .all(|r| r.domain.as_deref() == Some("api.telegram.org") && r.port == Some(443))
+    );
+    let requests = tg_handle.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (req, expected) in requests.iter().zip(["SIM", "восстановлен"]) {
+        let payload: Value = serde_json::from_str(&req.body).unwrap();
+        let text = payload["text"].as_str().unwrap();
+        assert!(text.contains(expected) && text.contains("UTC") && !text.contains("MARKER"));
     }
 }

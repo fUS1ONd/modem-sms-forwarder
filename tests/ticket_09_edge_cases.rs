@@ -364,6 +364,7 @@ fn memory_and_sim_alerts_are_not_silently_dropped_on_transient_telegram_rate_lim
         "<response><LocalInbox>0</LocalInbox><LocalMax>100</LocalMax><SimInbox>0</SimInbox><SimUnread>0</SimUnread><SimMax>10</SimMax></response>",
     );
     modem_serve(&listener, "/api/sms/sms-list", EMPTY_PAGE);
+    modem_serve(&listener, "/api/monitoring/status", "<response/>");
     let _ = service.event("sync");
 
     // Быстрый опрос: SIM достигает 90% (9/10) — возникают уведомления о приросте SIM и 90% памяти SIM.
@@ -376,6 +377,7 @@ fn memory_and_sim_alerts_are_not_silently_dropped_on_transient_telegram_rate_lim
         "<response><LocalInbox>0</LocalInbox><LocalMax>100</LocalMax><SimInbox>9</SimInbox><SimUnread>0</SimUnread><SimMax>10</SimMax></response>",
     );
 
+    modem_serve(&listener, "/api/monitoring/status", "<response/>");
     let first_delivery = service.event("delivery");
     assert_eq!(first_delivery["type"], "sim_growth");
 
@@ -386,6 +388,7 @@ fn memory_and_sim_alerts_are_not_silently_dropped_on_transient_telegram_rate_lim
             "/api/sms/sms-count",
             "<response><LocalInbox>0</LocalInbox><LocalMax>100</LocalMax><SimInbox>9</SimInbox><SimUnread>0</SimUnread><SimMax>10</SimMax></response>",
         );
+        modem_serve(&listener, "/api/monitoring/status", "<response/>");
     }
 
     service.stop();

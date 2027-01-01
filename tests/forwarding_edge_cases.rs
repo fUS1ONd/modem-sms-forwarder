@@ -335,6 +335,12 @@ fn modem_session(listener: &TcpListener) {
     );
 }
 
+fn modem_status(listener: &TcpListener) {
+    let (stream, req) = accept_modem(listener, "status");
+    assert_eq!(req.request_line, "GET /api/monitoring/status HTTP/1.1");
+    respond_modem(stream, 200, "<response/>");
+}
+
 fn modem_count(listener: &TcpListener, total: usize) {
     let (stream, req) = accept_modem(listener, "count");
     assert_eq!(req.request_line, "GET /api/sms/sms-count HTTP/1.1");
@@ -462,6 +468,7 @@ fn snapshot_rejects_duplicate_indices_and_excess_records_without_completing_init
     assert_eq!(err1["error"], "invalid_response");
     assert_eq!(err1["initial"], true);
     assert_eq!(err1["queue_depth"], 0);
+    assert_eq!(service.event("state")["state"], "invalid_response");
 
     // Попытка 2: записей больше, чем LocalInbox — несогласованный снимок.
     modem_count(&listener, 1);
@@ -491,6 +498,8 @@ fn snapshot_rejects_duplicate_indices_and_excess_records_without_completing_init
     assert_eq!(ok["initial"], true);
     assert_eq!(ok["queue_depth"], 1);
     assert_eq!(service.event("delivery")["result"], "ok");
+    modem_status(&listener);
+    assert_eq!(service.event("state")["state"], "healthy");
 
     service.stop();
     proxy_stop.store(true, Ordering::Release);
@@ -521,6 +530,7 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
     let first = sms_xml(1, 0, "a", "2026-02-28 11:22:33", "first");
     modem_count(&listener, 1);
     modem_list(&listener, 50, std::slice::from_ref(&first));
+    modem_status(&listener);
     assert_eq!(service.event("sync")["result"], "ok");
     assert_eq!(service.event("delivery")["result"], "ok");
 
@@ -530,6 +540,7 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
     assert!(req.body.contains("<ReadCount>1</ReadCount>"));
     respond_modem(stream, 500, "fail");
     assert_eq!(service.event("sync")["result"], "error");
+    assert_eq!(service.event("state")["state"], "unreachable");
 
     // Новая SMS вставлена ниже верхней записи — её обнаружит только полная сверка при восстановлении.
     let hidden = sms_xml(2, 1, "a", "2026-02-28 11:20:00", "recovered");
@@ -540,12 +551,15 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
     assert_eq!(recovered["result"], "ok");
     assert_eq!(recovered["new"], 1);
     assert_eq!(service.event("delivery")["result"], "ok");
+    modem_status(&listener);
+    assert_eq!(service.event("state")["state"], "healthy");
 
     service.stop();
     let restarted = Service::start(dir.path());
     modem_session(&listener);
     modem_count(&listener, rows.len());
     modem_list(&listener, 50, &rows);
+    modem_status(&listener);
     assert_eq!(restarted.event("sync")["queue_depth"], 1);
     assert_eq!(restarted.event("delivery")["result"], "ok");
     restarted.stop();
@@ -605,6 +619,7 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
             sms_xml(1, 0, "a", "2026-02-28 11:22:33", "rejected"),
         ],
     );
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 2);
 
     let rejected = service.event("delivery");
@@ -688,10 +703,12 @@ fn broken_proxy_is_not_probed_until_the_first_sms() {
     modem_session(&listener);
     modem_count(&listener, 0);
     modem_list(&listener, 50, &[]);
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 0);
     modem_list(&listener, 1, &[]);
     modem_count(&listener, 0);
     let row = [sms_xml(1, 0, "a", "", "first")];
+    modem_status(&listener);
     modem_list(&listener, 1, &row);
     modem_count(&listener, 1);
     assert_eq!(
@@ -699,6 +716,7 @@ fn broken_proxy_is_not_probed_until_the_first_sms() {
         io::ErrorKind::WouldBlock
     );
     modem_list(&listener, 50, &row);
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 1);
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -741,6 +759,7 @@ fn rate_limited_warning_delays_the_next_sms_without_repeating() {
     ];
     modem_count(&listener, 2);
     modem_list(&listener, 50, &rows);
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 2);
     assert_eq!(service.event("delivery")["result"], "rejected");
     let warning = service.event("delivery");
@@ -776,6 +795,7 @@ fn restart_during_rate_limit_forgets_pending_read_and_removed_sms() {
             sms_xml(1, 0, "a", "", "removed"),
         ],
     );
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 3);
     let failure = service.event("delivery");
     assert_eq!(failure["error"], "rate_limited");
@@ -787,6 +807,7 @@ fn restart_during_rate_limit_forgets_pending_read_and_removed_sms() {
     modem_session(&listener);
     modem_count(&listener, 2);
     modem_list(&listener, 50, &[unread, sms_xml(2, 1, "a", "", "opened")]);
+    modem_status(&listener);
     assert_eq!(restarted.event("sync")["queue_depth"], 1);
     let sent = restarted.event("delivery");
     assert_eq!(sent["attempt"], 1);
@@ -822,6 +843,7 @@ fn retry_and_summary_use_the_proxy_without_reordering_sms() {
         ];
         modem_count(&listener, 2);
         modem_list(&listener, 50, &rows);
+        modem_status(&listener);
         assert_eq!(service.event("sync")["queue_depth"], 2);
         let failure = service.event("delivery");
         assert_eq!(failure["attempt"], 1);
@@ -885,6 +907,7 @@ fn startup_reads_to_the_short_page_and_includes_old_unread_sms() {
         if total >= 50 {
             scan(&listener, &rows);
         }
+        modem_status(&listener);
         let sync = service.event("sync");
         assert_eq!(sync["result"], "ok");
         assert_eq!(sync["records"], total);
@@ -912,6 +935,7 @@ fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
     modem_count(&listener, 100);
     scan(&listener, &rows[51..]);
     scan(&listener, &rows[51..]);
+    modem_status(&listener);
     assert_eq!(service.event("sync")["queue_depth"], 0);
     modem_list(&listener, 1, &rows[..1]);
     modem_count(&listener, 151);
@@ -919,6 +943,7 @@ fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
         modem_page(&listener, 1, 50, &rows[..50]);
         modem_page(&listener, 2, 50, &rows[50..100]);
     }
+    modem_status(&listener);
     let sync = service.event("sync");
     assert_eq!(sync["new"], 51);
     assert_eq!(sync["pages"], 2);
@@ -941,6 +966,10 @@ fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let (reader, req) = read_http_request(stream).unwrap();
+                if req.request_line == "GET /api/monitoring/status HTTP/1.1" {
+                    respond_modem(reader.into_inner(), 200, "<response/>");
+                    continue;
+                }
                 if req.request_line == "GET /api/sms/sms-count HTTP/1.1" {
                     respond_modem(
                         reader.into_inner(),
@@ -995,6 +1024,7 @@ fn periodic_sync_finds_a_read_replacement_below_unchanged_head() {
         if text == "after" {
             modem_list(&listener, 1, &[sms_xml(2, 1, "test", "", "head")]);
             modem_count(&listener, 2);
+            modem_status(&listener);
         }
         modem_count(&listener, 2);
         modem_list(
@@ -1005,6 +1035,7 @@ fn periodic_sync_finds_a_read_replacement_below_unchanged_head() {
                 sms_xml(1, 1, "test", "", text),
             ],
         );
+        modem_status(&listener);
         assert_eq!(service.event("sync")["queue_depth"], depth);
     }
     assert_eq!(service.event("delivery")["result"], "ok");
@@ -1040,6 +1071,7 @@ fn shifted_pages_truncated_xml_and_session_loss_never_commit_partial_startup() {
     modem_page(&listener, 2, 50, &rows[50..]);
     modem_list(&listener, 50, &rows[..50]);
     failed("invalid_response");
+    assert_eq!(service.event("state")["state"], "invalid_response");
 
     first_page(&rows);
     modem_page(&listener, 2, 50, &[]);
@@ -1055,6 +1087,7 @@ fn shifted_pages_truncated_xml_and_session_loss_never_commit_partial_startup() {
         respond_modem(stream, 200, body);
         failed(error);
     }
+    assert_eq!(service.event("state")["state"], "api_unavailable");
     modem_session(&listener);
     modem_count(&listener, rows.len());
     scan(&listener, &rows);
@@ -1063,6 +1096,8 @@ fn shifted_pages_truncated_xml_and_session_loss_never_commit_partial_startup() {
     assert_eq!(sync["queue_depth"], 1);
     assert_eq!(sync["initial"], true);
     assert_eq!(service.event("delivery")["result"], "ok");
+    modem_status(&listener);
+    assert_eq!(service.event("state")["state"], "healthy");
     service.stop();
     let requests = finish();
     assert_eq!(requests.len(), 1);
