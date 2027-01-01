@@ -1,0 +1,23 @@
+services:
+  forwarder:
+    image: ${APP_IMAGE:-ghcr.io/fus1ond/modem-sms-forwarder:dev}
+    command: ["run", "--config", "/config.toml", "--secrets-file", "/secrets.env"]
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: on-failure
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./secrets.env
+        target: /secrets.env
+        read_only: true
+        bind:
+          create_host_path: false
