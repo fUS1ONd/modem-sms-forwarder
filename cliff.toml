@@ -1,0 +1,54 @@
+# Конфигурация git-cliff 2.14.2 для генерации CHANGELOG.md из детерминированного JSON-контекста.
+# Отбор PR, вложенных и сводных слияний, выпускных коммитов и прямых коммитов выполняет scripts/generate-changelog.py.
+
+[changelog]
+header = """# История изменений
+
+Все заметные изменения проекта фиксируются в этом файле.
+Файл формируется локально по истории Git с помощью закреплённой версии `git-cliff`.
+
+"""
+body = """{% if version %}\
+## {{ version }} — {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+## Без версии
+{% endif %}\
+{% if previous and previous.version %}
+[Полное сравнение изменений]({{ extra.repo_url }}/compare/{{ previous.version }}...{{ version }})
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+
+{% for commit in commits %}\
+- {{ commit.message }}{% if commit.github.pr_number %} ([#{{ commit.github.pr_number }}]({{ extra.repo_url }}/pull/{{ commit.github.pr_number }}), [{{ commit.id | truncate(length=7, end="") }}]({{ extra.repo_url }}/commit/{{ commit.id }})){% else %} ([{{ commit.id | truncate(length=7, end="") }}]({{ extra.repo_url }}/commit/{{ commit.id }})){% endif %}
+{% endfor %}{% endfor %}
+"""
+trim = true
+render_always = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+require_conventional = false
+split_commits = false
+protect_breaking_commits = false
+commit_parsers = [
+    { message = "^feat", group = "<!-- 00 -->Новые возможности" },
+    { message = "^fix", group = "<!-- 01 -->Исправления" },
+    { message = "^perf", group = "<!-- 02 -->Производительность" },
+    { message = "^refactor", group = "<!-- 03 -->Рефакторинг" },
+    { message = "^docs", group = "<!-- 04 -->Документация" },
+    { message = "^test", group = "<!-- 05 -->Тесты" },
+    { message = "^build", group = "<!-- 06 -->Сборка" },
+    { message = "^ci", group = "<!-- 07 -->Автоматизация и CI" },
+    { message = "^style", group = "<!-- 08 -->Оформление кода" },
+    { message = "^chore", group = "<!-- 09 -->Обслуживание" },
+    { message = "^revert", group = "<!-- 10 -->Откаты" },
+]
+filter_commits = true
+fail_on_unmatched_commit = false
+use_branch_tags = false
+topo_order = false
+topo_order_commits = true
+sort_commits = "oldest"
+recurse_submodules = false
