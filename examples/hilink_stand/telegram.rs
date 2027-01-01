@@ -74,14 +74,24 @@ pub struct CapturedMessage {
     pub reply_markup: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_preview_options: Option<Value>,
+    pub payload: Value,
 }
 
 pub fn redact_bot_path(raw_target: &str) -> String {
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
-    if let Some(rest) = path.strip_prefix("/bot")
-        && let Some((_, tail)) = rest.split_once('/')
+    let without_query = raw_target.split(['?', '#']).next().unwrap_or(raw_target);
+    let path = if let Some((_, rest)) = without_query.split_once("://") {
+        rest.find('/').map_or("/", |idx| &rest[idx..])
+    } else {
+        without_query
+    };
+    if let Some(prefix) = path.get(..4)
+        && prefix.eq_ignore_ascii_case("/bot")
     {
-        return format!("/bot<REDACTED>/{tail}");
+        let rest = &path[4..];
+        return match rest.split_once('/') {
+            Some((_, tail)) => format!("/bot<REDACTED>/{tail}"),
+            None => "/bot<REDACTED>".to_owned(),
+        };
     }
     path.to_owned()
 }
@@ -126,6 +136,7 @@ impl TelegramBox {
             entities: payload.get("entities").cloned(),
             reply_markup: payload.get("reply_markup").cloned(),
             link_preview_options: payload.get("link_preview_options").cloned(),
+            payload,
         };
         inner.messages.push(msg);
         self.changed.notify_all();
@@ -237,6 +248,69 @@ pub fn spawn_telegram(
     })
 }
 
+fn write_json_response(
+    tls: &mut StreamOwned<ServerConnection, TcpStream>,
+    status: &str,
+    resp_body: &str,
+) -> io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    tls.write_all(response.as_bytes())?;
+    tls.flush()
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader
+            .read_line(&mut size_line)
+            .map_err(|_| ("400 Bad Request", "Invalid chunked body"))?
+            == 0
+        {
+            return Err(("400 Bad Request", "Unexpected EOF in chunked body"));
+        }
+        let trimmed = size_line.trim_end_matches(['\r', '\n']);
+        let hex = trimmed.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| ("400 Bad Request", "Invalid chunk size"))?;
+        if size == 0 {
+            // Пропускаем возможные trailer-заголовки до пустой строки.
+            loop {
+                let mut trailer = String::new();
+                if reader
+                    .read_line(&mut trailer)
+                    .map_err(|_| ("400 Bad Request", "Invalid chunk trailer"))?
+                    == 0
+                {
+                    return Err(("400 Bad Request", "Missing chunk terminator"));
+                }
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        if body.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err(("413 Payload Too Large", "Request body too large"));
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|_| ("400 Bad Request", "Truncated chunk data"))?;
+        let mut crlf = String::new();
+        reader
+            .read_line(&mut crlf)
+            .map_err(|_| ("400 Bad Request", "Missing chunk CRLF"))?;
+        if crlf != "\r\n" && crlf != "\n" {
+            return Err(("400 Bad Request", "Invalid chunk terminator"));
+        }
+    }
+}
+
 fn handle_tls_request(
     stream: StreamOwned<ServerConnection, TcpStream>,
     outbox: &Arc<TelegramBox>,
@@ -250,24 +324,84 @@ fn handle_tls_request(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
+    let mut header_error: Option<(&'static str, &'static str)> = None;
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
         if header == "\r\n" || header == "\n" || header.is_empty() {
             break;
         }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = header.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    header_error = Some(("400 Bad Request", "Invalid Content-Length"));
+                    continue;
+                }
+                match value.parse::<usize>() {
+                    Ok(len) if content_length.is_none_or(|prev| prev == len) => {
+                        content_length = Some(len);
+                    }
+                    Ok(_) => header_error = Some(("400 Bad Request", "Conflicting Content-Length")),
+                    Err(_) => header_error = Some(("400 Bad Request", "Invalid Content-Length")),
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                transfer_encoding = Some(value.to_ascii_lowercase());
+            }
         }
     }
-    if content_length > MAX_BODY_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+
+    if let Some((status, desc)) = header_error {
+        let resp = json!({ "ok": false, "error_code": 400, "description": desc }).to_string();
+        return write_json_response(reader.get_mut(), status, &resp);
     }
-    let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body)?;
+
+    let body = match (transfer_encoding.as_deref(), content_length) {
+        (Some(_), Some(_)) => {
+            let resp = json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Conflicting Transfer-Encoding and Content-Length"
+            })
+            .to_string();
+            return write_json_response(reader.get_mut(), "400 Bad Request", &resp);
+        }
+        (Some("chunked"), None) => match read_chunked_body(&mut reader) {
+            Ok(bytes) => bytes,
+            Err((status, desc)) => {
+                let code = if status.starts_with("413") { 413 } else { 400 };
+                let resp =
+                    json!({ "ok": false, "error_code": code, "description": desc }).to_string();
+                return write_json_response(reader.get_mut(), status, &resp);
+            }
+        },
+        (Some(_), None) => {
+            let resp = json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Unsupported Transfer-Encoding"
+            })
+            .to_string();
+            return write_json_response(reader.get_mut(), "400 Bad Request", &resp);
+        }
+        (None, Some(len)) => {
+            if len > MAX_BODY_BYTES {
+                let resp = json!({
+                    "ok": false,
+                    "error_code": 413,
+                    "description": "Request body too large"
+                })
+                .to_string();
+                return write_json_response(reader.get_mut(), "413 Payload Too Large", &resp);
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf)?;
+            buf
+        }
+        (None, None) => Vec::new(),
+    };
 
     let (status, resp_body) =
         if method == "POST" && redact_bot_path(target) == "/bot<REDACTED>/sendMessage" {
@@ -283,11 +417,5 @@ fn handle_tls_request(
             )
         };
 
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
-    );
-    let tls = reader.get_mut();
-    tls.write_all(response.as_bytes())?;
-    tls.flush()
+    write_json_response(reader.get_mut(), status, &resp_body)
 }

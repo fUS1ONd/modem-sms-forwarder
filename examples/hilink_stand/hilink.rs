@@ -146,7 +146,15 @@ pub fn xml_escape(input: &str) -> String {
             '\'' => out.push_str("&apos;"),
             // По XML 1.0 голый CR нормализуется парсером в LF; числовая ссылка сохраняет байты.
             '\r' => out.push_str("&#xD;"),
-            other => out.push(other),
+            '\t'
+            | '\n'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => {
+                out.push(ch);
+            }
+            // Остальные управляющие символы запрещены в XML 1.0 и ломают разбор всего sms-list.
+            _ => {}
         }
     }
     out

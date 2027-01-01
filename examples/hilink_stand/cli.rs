@@ -14,10 +14,10 @@ use serde_json::json;
 use super::{
     generator::{self, Format},
     stand::{
-        CONTROL_SOCKET_NAME, ControlRequest, ControlResponse, STAND_LOG_NAME, STAND_PID_NAME,
-        StandInstance, StandMode, StartOptions, cleanup_state_dir, create_private_dir,
-        default_state_dir, read_pid_file, send_control_request, signal_pid, wait_for_pid_exit,
-        write_private_file,
+        CONFIG_FILE_NAME, CONTROL_SOCKET_NAME, ControlRequest, ControlResponse, STAND_LOG_NAME,
+        STAND_PID_NAME, StandInstance, StandMode, StartOptions, cleanup_state_dir,
+        create_private_dir, default_state_dir, read_pid_file, send_control_request, signal_pid,
+        wait_for_pid_exit, write_private_file,
     },
 };
 
@@ -72,12 +72,7 @@ fn find_default_binary() -> PathBuf {
     debug
 }
 
-struct ParsedStart {
-    options: StartOptions,
-    foreground: bool,
-}
-
-fn parse_start_args(args: &[OsString]) -> Result<ParsedStart, String> {
+fn parse_start_args(args: &[OsString]) -> Result<StartOptions, String> {
     let mut state_dir = default_state_dir();
     let mut binary_path = find_default_binary();
     let mut chat_id: Option<i64> = None;
@@ -88,7 +83,6 @@ fn parse_start_args(args: &[OsString]) -> Result<ParsedStart, String> {
     let mut real_telegram = false;
     let mut socks5_proxy: Option<String> = None;
     let mut secrets_file: Option<PathBuf> = None;
-    let mut foreground = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -115,7 +109,6 @@ fn parse_start_args(args: &[OsString]) -> Result<ParsedStart, String> {
             "--real-telegram" => real_telegram = true,
             "--socks5-proxy" => socks5_proxy = Some(take_utf8(args, &mut i, arg)?),
             "--secrets-file" => secrets_file = Some(PathBuf::from(take_value(args, &mut i, arg)?)),
-            "--foreground" => foreground = true,
             _ => return Err(format!("Неизвестный параметр команды start: {arg}")),
         }
         i += 1;
@@ -157,10 +150,7 @@ fn parse_start_args(args: &[OsString]) -> Result<ParsedStart, String> {
         mode,
     };
     options.validate()?;
-    Ok(ParsedStart {
-        options,
-        foreground,
-    })
+    Ok(options)
 }
 
 fn unwrap_ok(resp: ControlResponse) -> Result<serde_json::Value, String> {
@@ -171,8 +161,7 @@ fn unwrap_ok(resp: ControlResponse) -> Result<serde_json::Value, String> {
 }
 
 fn cmd_start(args: &[OsString]) -> Result<String, String> {
-    let parsed = parse_start_args(args)?;
-    let opts = parsed.options;
+    let opts = parse_start_args(args)?;
 
     if opts.state_dir.join(CONTROL_SOCKET_NAME).exists()
         && send_control_request(&opts.state_dir, &ControlRequest::Status).is_ok()
@@ -181,16 +170,6 @@ fn cmd_start(args: &[OsString]) -> Result<String, String> {
             "Стенд уже запущен в каталоге {}. Остановите его командой stop",
             opts.state_dir.display()
         ));
-    }
-
-    if parsed.foreground {
-        let mut stand = StandInstance::start(&opts)?;
-        let status = stand.status();
-        let output =
-            serde_json::to_string_pretty(&status).map_err(|_| "Не удалось сериализовать статус")?;
-        stand.wait_until_stopped();
-        stand.stop();
-        return Ok(output);
     }
 
     create_private_dir(&opts.state_dir)?;
@@ -269,8 +248,8 @@ fn cmd_start(args: &[OsString]) -> Result<String, String> {
 }
 
 fn cmd_daemon(args: &[OsString]) -> Result<String, String> {
-    let parsed = parse_start_args(args)?;
-    let mut stand = StandInstance::start(&parsed.options)?;
+    let options = parse_start_args(args)?;
+    let mut stand = StandInstance::start(&options)?;
     stand.wait_until_stopped();
     stand.stop();
     Ok(String::new())
@@ -470,6 +449,16 @@ fn cmd_stop(args: &[OsString]) -> Result<String, String> {
     let state_dir = parse_state_dir_only(args, "stop")?;
     if !Path::new(&state_dir).exists() {
         return Ok(json!({ "stopped": true, "already_stopped": true }).to_string());
+    }
+
+    let has_stand_artifacts = [CONTROL_SOCKET_NAME, STAND_PID_NAME, CONFIG_FILE_NAME]
+        .iter()
+        .any(|name| state_dir.join(name).exists());
+    if !has_stand_artifacts {
+        return Err(format!(
+            "Отказ удалять каталог {}: не найдены файлы состояния стенда ({CONTROL_SOCKET_NAME}, {STAND_PID_NAME}, {CONFIG_FILE_NAME})",
+            state_dir.display()
+        ));
     }
 
     let pid = read_pid_file(&state_dir.join(STAND_PID_NAME));

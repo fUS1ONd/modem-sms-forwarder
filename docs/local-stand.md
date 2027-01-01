@@ -54,7 +54,7 @@ cargo run --locked --example hilink_stand -- stop --state-dir .stand
 - После `reset` счётчик `Index` продолжает расти, поэтому новая SMS после сброса гарантированно доставляется.
 - Команды `inject` и `generate` (без `--dry-run`) выводят только метаданные и не печатают тексты SMS и коды.
 - Флаг `--dry-run` у `generate` печатает синтетические примеры без обращения к стенду.
-- Вывод `messages` показывает фактический JSON запроса `sendMessage`: `chat_id`, `text`, `link_preview_options`, а также `entities` и `reply_markup`, если сервис их передал.
+- Вывод `messages` показывает фактический JSON запроса `sendMessage`: `chat_id`, `text`, `link_preview_options`, `entities` и `reply_markup` (если переданы), а также полное тело запроса в поле `payload` (для проверки отсутствия лишних полей, например `parse_mode`).
 
 ## Режим живой приёмки Desktop (`--real-telegram`)
 

@@ -139,7 +139,7 @@ pub fn default_state_dir() -> PathBuf {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         && !runtime.is_empty()
     {
-        let candidate = PathBuf::from(runtime).join("modem-sms-forwarder-stand");
+        let candidate = PathBuf::from(runtime).join("msf-hilink-stand");
         if candidate.join(CONTROL_SOCKET_NAME).as_os_str().len() < 100 {
             return candidate;
         }
@@ -540,17 +540,29 @@ impl StandInstance {
         if let Some(ca_path) = &ca_path {
             cmd.env("SSL_CERT_FILE", ca_path);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|_| "Не удалось запустить бинарник modem-sms-forwarder")?;
 
-        let listener = UnixListener::bind(&socket_path)
-            .map_err(|_| "Не удалось создать локальный сокет управления")?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Не удалось установить права 0600 на сокет управления")?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| "Не удалось настроить сокет управления")?;
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            Err(_) => {
+                terminate_child(&mut child, STOP_GRACE_TIMEOUT);
+                return Err("Не удалось создать локальный сокет управления".into());
+            }
+        };
+        if fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).is_err() {
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            terminate_child(&mut child, STOP_GRACE_TIMEOUT);
+            return Err("Не удалось установить права 0600 на сокет управления".into());
+        }
+        if listener.set_nonblocking(true).is_err() {
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            terminate_child(&mut child, STOP_GRACE_TIMEOUT);
+            return Err("Не удалось настроить сокет управления".into());
+        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(SharedState {
@@ -590,10 +602,6 @@ impl StandInstance {
             socket_path,
             stopped: false,
         })
-    }
-
-    pub fn status(&self) -> StatusSnapshot {
-        self.shared.status()
     }
 
     pub fn wait_until_stopped(&self) {

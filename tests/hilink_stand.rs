@@ -169,6 +169,8 @@ fn end_to_end_inject_unicode_repeat_reset_and_no_log_leaks() {
     assert_eq!(msgs[0]["path"], "/bot<REDACTED>/sendMessage");
     assert_eq!(msgs[0]["chat_id"], 42);
     assert_eq!(msgs[0]["link_preview_options"]["is_disabled"], true);
+    assert!(msgs[0]["payload"].is_object());
+    assert!(msgs[0]["payload"].get("parse_mode").is_none());
     let text0 = msgs[0]["text"].as_str().unwrap();
     assert!(text0.starts_with("ExampleBank · SIM 0012\n15.06.2026 12:34:56 МСК\n\n"));
     assert!(text0.ends_with(unicode_body));
@@ -319,11 +321,11 @@ fn end_to_end_inject_unicode_repeat_reset_and_no_log_leaks() {
     );
 
     // Проверяем, что стенд действительно провёл сервис через все 4 API HiLink.
-    let status = stand.status();
-    assert!(status.hilink_requests.ses_tok_info >= 1);
-    assert!(status.hilink_requests.status >= 1);
-    assert!(status.hilink_requests.sms_count >= 1);
-    assert!(status.hilink_requests.sms_list >= 1);
+    let status = unwrap_ok(send_control_request(&state_dir, &ControlRequest::Status).unwrap());
+    assert!(status["hilink_requests"]["ses_tok_info"].as_u64().unwrap() >= 1);
+    assert!(status["hilink_requests"]["status"].as_u64().unwrap() >= 1);
+    assert!(status["hilink_requests"]["sms_count"].as_u64().unwrap() >= 1);
+    assert!(status["hilink_requests"]["sms_list"].as_u64().unwrap() >= 1);
 
     // Проверяем отсутствие утечек содержимого SMS, кодов и токенов в журнале сервиса.
     let forwarder_log = fs::read_to_string(state_dir.join(FORWARDER_LOG_NAME)).unwrap();
@@ -630,11 +632,16 @@ fn real_telegram_mode_validates_explicit_flags_and_rejects_bad_proxy() {
     let mut stand = StandInstance::start(&opts).unwrap();
     assert!(!state_dir.join(CA_FILE_NAME).exists());
     assert!(!state_dir.join(SECRETS_FILE_NAME).exists());
-    let status = stand.status();
-    assert_eq!(status.mode, "real_telegram");
-    assert!(status.hilink_url.starts_with("http://127.0.0.1:"));
-    assert_eq!(status.captured_messages, None);
-    assert_eq!(status.inbox_count, 0);
+    let status = unwrap_ok(send_control_request(&state_dir, &ControlRequest::Status).unwrap());
+    assert_eq!(status["mode"], "real_telegram");
+    assert!(
+        status["hilink_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+    assert!(status.get("captured_messages").is_none());
+    assert_eq!(status["inbox_count"], 0);
 
     let err = run_with_stdin(
         &args(&["messages", "--state-dir", state_dir.to_str().unwrap()]),
