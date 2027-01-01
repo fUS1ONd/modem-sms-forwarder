@@ -334,8 +334,7 @@ fn modem_serve(listener: &TcpListener, expected_path: &str, response: &str) {
     .unwrap();
 }
 
-const SESSION: &str =
-    "<response><SesInfo>SessionID=MARKER_cookie</SesInfo><TokInfo>MARKER_token</TokInfo></response>";
+const SESSION: &str = "<response><SesInfo>SessionID=MARKER_cookie</SesInfo><TokInfo>MARKER_token</TokInfo></response>";
 const EMPTY_PAGE: &str = "<response><Count>0</Count><Messages></Messages></response>";
 
 #[test]
