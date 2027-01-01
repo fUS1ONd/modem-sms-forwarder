@@ -211,7 +211,7 @@ fn notice(
     text: &str,
     mut event: Value,
 ) {
-    // Служебная отправка не открывает новый инцидент, но лимит действует и для следующей SMS.
+    // Сводка и предупреждение об отклонении не открывают новый инцидент, но лимит действует и для следующей SMS.
     let result = send(text);
     event["attempt"] = 1.into();
     event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
@@ -245,66 +245,64 @@ fn deliver(
     let mut rejected = Vec::new();
     let mut outage = None;
     for outgoing in rx {
-        let item = match outgoing {
-            Outgoing::Sms(item) => item,
-            Outgoing::Notice { kind, text } => {
-                notice(
-                    shared,
-                    &mut send,
-                    &mut sleep,
-                    &text,
-                    json!({"event":"delivery","type":kind}),
-                );
-                continue;
+        let (kind, text) = match &outgoing {
+            Outgoing::Sms(item) => {
+                if shared.config.filters.excludes(&item.sender) {
+                    shared.depth.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                ("sms", &item.text)
             }
+            Outgoing::Notice { kind, text } => (*kind, text),
         };
-        if shared.config.filters.excludes(&item.sender) {
-            shared.depth.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
         let mut attempt = 0u32;
         let mut last_failure = None;
         loop {
             attempt = attempt.saturating_add(1);
-            match send(&item.text) {
+            match send(text) {
                 result @ (Ok(()) | Err(DeliveryError::RequestRejected)) => {
                     let confirmed = clock();
-                    let depth = shared.depth.fetch_sub(1, Ordering::Relaxed) - 1;
+                    let depth = match &outgoing {
+                        Outgoing::Sms(_) => shared.depth.fetch_sub(1, Ordering::Relaxed) - 1,
+                        Outgoing::Notice { .. } => shared.depth.load(Ordering::Relaxed),
+                    };
                     let recovery = outage
                         .take()
                         .map(|start| (confirmed.duration_since(start), Timestamp::now()));
                     if result.is_ok() {
-                        let latency = confirmed.duration_since(item.detected);
-                        drop(item);
-                        shared.log(
-                            "info",
-                            json!({
-                                "event": "delivery", "type": "sms", "result": "ok",
-                                "attempt": attempt, "delivery_latency_ms": latency.as_millis()
-                            }),
-                        );
+                        let mut event = json!({
+                            "event": "delivery", "type": kind, "result": "ok", "attempt": attempt
+                        });
+                        if let Outgoing::Sms(item) = &outgoing {
+                            event["delivery_latency_ms"] =
+                                json!(confirmed.duration_since(item.detected).as_millis());
+                        }
+                        drop(outgoing);
+                        shared.log("info", event);
                     } else {
-                        shared.log(
-                            "error",
-                            json!({
-                                "event": "delivery", "type": "sms", "result": "rejected",
-                                "attempt": attempt, "error": DeliveryError::RequestRejected.code()
-                            }),
-                        );
-                        rejected.push(item);
-                        let warning = format!(
-                            "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
-                            format.time(Timestamp::now())
-                        );
-                        notice(
-                            shared,
-                            &mut send,
-                            &mut sleep,
-                            &warning,
-                            json!({
-                                "event":"delivery", "type":"rejection_warning"
-                            }),
-                        );
+                        let event = json!({
+                            "event": "delivery", "type": kind, "result": "rejected",
+                            "attempt": attempt, "error": DeliveryError::RequestRejected.code()
+                        });
+                        if let Outgoing::Sms(item) = outgoing {
+                            shared.log("error", event);
+                            rejected.push(item);
+                            let warning = format!(
+                                "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
+                                format.time(Timestamp::now())
+                            );
+                            notice(
+                                shared,
+                                &mut send,
+                                &mut sleep,
+                                &warning,
+                                json!({
+                                    "event":"delivery", "type":"rejection_warning"
+                                }),
+                            );
+                        } else {
+                            shared.log("warn", event);
+                        }
                     }
                     if let Some((duration, at)) = recovery {
                         let summary = format!(
@@ -340,7 +338,7 @@ fn deliver(
                         shared.log(
                             "warn",
                             json!({
-                                "event": "delivery", "type": "sms", "result": "error",
+                                "event": "delivery", "type": kind, "result": "error",
                                 "attempt": attempt, "error": error.code(),
                                 "duration_ms":failed.duration_since(start).as_millis(),
                                 "retry_delay_ms": delay.saturating_mul(1000)
@@ -373,6 +371,45 @@ mod tests {
         }
         assert_eq!(now - start, Duration::from_secs(294));
         assert_eq!(polling.next_poll(now, deadline), deadline);
+    }
+
+    #[test]
+    fn rejected_notice_closes_outage_without_recursive_warning() {
+        let shared = Shared {
+            config: Config::parse(include_str!("../config.example.toml")).unwrap(),
+            depth: AtomicUsize::new(0),
+        };
+        let (tx, rx) = mpsc::channel();
+        for text in ["first", "second"] {
+            tx.send(Outgoing::Notice {
+                kind: "memory",
+                text: text.into(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let now = std::cell::Cell::new(Instant::now());
+        let mut sent = Vec::new();
+        deliver(
+            &shared,
+            rx,
+            |text| {
+                sent.push(text.to_owned());
+                match sent.len() {
+                    1 => Err(DeliveryError::ChannelUnavailable),
+                    2 => Err(DeliveryError::ResponseLost),
+                    3 => Err(DeliveryError::RequestRejected),
+                    _ => Ok(()),
+                }
+            },
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+        );
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[..3], ["first"; 3]);
+        assert!(sent[3].contains("восстановлена") && sent[3].contains("3 с."));
+        assert_eq!(sent[4], "second");
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -328,12 +328,14 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         );
     };
     counts(89, "100", "8", "1", "10");
-    let rows: Vec<_> = (1..=89).rev().map(|i| sms(i, 0, "spam", "skip")).collect();
+    let mut rows: Vec<_> = (1..=89).rev().map(|i| sms(i, 0, "spam", "skip")).collect();
+    rows[88] = sms(1, 0, "a", "first");
     for _ in 0..2 {
         modem(&listener, "50", &page(&rows[..50]));
         modem_page(&listener, "50", 2, &page(&rows[50..]));
     }
-    assert_eq!(service.event("sync")["excluded"], 89);
+    assert_eq!(service.event("sync")["excluded"], 88);
+    service.delivered();
     let latest = || modem(&listener, "1", &page(&rows[..1]));
     let poll = |used, max, sim, unread, capacity| {
         latest();
@@ -384,12 +386,19 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
     transition("sim", 100, true);
     sent("sim_growth");
     sent("memory");
+    let mut changed = vec![sms(90, 0, "a", "second")];
+    modem(&listener, "1", &page(&changed));
+    counts(11, "12", "10", "3", "10");
+    changed.extend_from_slice(&rows[..10]);
+    modem(&listener, "50", &page(&changed));
+    assert_eq!(service.event("sync")["new"], 1);
+    service.delivered();
     service.stop();
     proxy_stop.store(true, Ordering::Release);
     tg_stop.store(true, Ordering::Release);
     let routes = proxy_handle.join().unwrap();
     let requests = tg_handle.join().unwrap();
-    assert_eq!(routes.len(), 8);
+    assert_eq!(routes.len(), 10);
     assert!(
         routes
             .iter()
@@ -405,8 +414,18 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         "Новые SMS в памяти SIM",
         "Память SIM: 100%",
     ];
-    assert_eq!(requests.len(), expected.len());
-    for (req, prefix) in requests.iter().zip(expected) {
+    assert_eq!(requests.len(), expected.len() + 2);
+    for (request, body) in [(&requests[0], "first"), (&requests[9], "second")] {
+        let payload: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(payload["chat_id"], TEST_CHAT_ID);
+        assert!(
+            payload["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("\n\nMARKER_{body}"))
+        );
+    }
+    for (req, prefix) in requests[1..9].iter().zip(expected) {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["chat_id"], TEST_CHAT_ID);
         let text = body["text"].as_str().unwrap();

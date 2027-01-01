@@ -45,6 +45,7 @@ pub(crate) struct Client<'a> {
 
 pub(crate) struct Counts {
     pub local: u32,
+    pub local_unread: Option<u32>,
     pub local_max: Option<u32>,
     pub sim: Option<u32>,
     pub sim_unread: Option<u32>,
@@ -148,8 +149,8 @@ fn number(root: Node<'_, '_>, name: &str) -> Result<u32> {
         .map_err(|_| Error::InvalidResponse)
 }
 
-fn optional(root: Node<'_, '_>, name: &str) -> String {
-    number(root, name).map_or_else(|_| "unknown".into(), |n| n.to_string())
+fn optional(value: Option<u32>) -> String {
+    value.map_or_else(|| "unknown".into(), |n| n.to_string())
 }
 
 impl<'a> Client<'a> {
@@ -195,6 +196,7 @@ impl<'a> Client<'a> {
         self.request("/api/sms/sms-count", None, |root| {
             Ok(Counts {
                 local: number(root, "LocalInbox")?,
+                local_unread: number(root, "LocalUnread").ok(),
                 local_max: number(root, "LocalMax").ok(),
                 sim: number(root, "SimInbox").ok(),
                 sim_unread: number(root, "SimUnread").ok(),
@@ -395,23 +397,21 @@ fn diagnose(
     mut sleep: impl FnMut(Duration),
 ) -> Result<String> {
     let mut client = Client::new(base, connect, request, Some(&mut sleep));
-    client.session()?;
-    let [inbox, unread, max, sim, sim_unread, sim_max] =
-        client.request("/api/sms/sms-count", None, |root| {
-            Ok([
-                number(root, "LocalInbox")?.to_string(),
-                optional(root, "LocalUnread"),
-                optional(root, "LocalMax"),
-                optional(root, "SimInbox"),
-                optional(root, "SimUnread"),
-                optional(root, "SimMax"),
-            ])
-        })?;
+    let counts = client.counts()?;
+    let inbox = counts.local;
+    let unread = optional(counts.local_unread);
+    let max = optional(counts.local_max);
+    let sim = optional(counts.sim);
+    let sim_unread = optional(counts.sim_unread);
+    let sim_max = optional(counts.sim_max);
     let latest = client.list(1, 1, |_| Ok(()))?.len();
     let page = client.list(1, PAGE_SIZE as u32, |_| Ok(()))?.len();
     let (sim_status, service_status) = client
         .request(STATUS, None, |root| {
-            Ok((optional(root, "SimStatus"), optional(root, "ServiceStatus")))
+            Ok((
+                optional(number(root, "SimStatus").ok()),
+                optional(number(root, "ServiceStatus").ok()),
+            ))
         })
         .or_else(|e| match e {
             Error::Unsupported => Ok(("unknown".to_owned(), "unknown".to_owned())),
