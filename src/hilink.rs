@@ -43,6 +43,14 @@ pub(crate) struct Client<'a> {
     token: String,
 }
 
+pub(crate) struct Counts {
+    pub local: u32,
+    pub local_max: Option<u32>,
+    pub sim: Option<u32>,
+    pub sim_unread: Option<u32>,
+    pub sim_max: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct Scan {
     pub pages: usize,
@@ -182,15 +190,25 @@ impl<'a> Client<'a> {
         Ok(self.list(1, 1, parse_sms)?.pop())
     }
 
+    pub(crate) fn counts(&mut self) -> Result<Counts> {
+        self.begin_read()?;
+        self.request("/api/sms/sms-count", None, |root| {
+            Ok(Counts {
+                local: number(root, "LocalInbox")?,
+                local_max: number(root, "LocalMax").ok(),
+                sim: number(root, "SimInbox").ok(),
+                sim_unread: number(root, "SimUnread").ok(),
+                sim_max: number(root, "SimMax").ok(),
+            })
+        })
+    }
+
     pub(crate) fn snapshot(
         &mut self,
+        total: u32,
         scan: &mut Scan,
         boundary: Option<crate::sms::Identity>,
     ) -> Result<Vec<Sms>> {
-        self.begin_read()?;
-        let total = self.request("/api/sms/sms-count", None, |root| {
-            number(root, "LocalInbox")
-        })?;
         let mut rows = Vec::new();
         let mut indices = std::collections::HashSet::new();
         loop {

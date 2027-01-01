@@ -392,6 +392,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
     assert_eq!(err["error"], "channel_unavailable");
 
     modem_list(&listener, std::slice::from_ref(&first));
+    modem_count(&listener, 1);
 
     let rejected = service.event("delivery");
     assert_eq!(rejected["result"], "rejected");
@@ -402,6 +403,7 @@ fn outage_closed_when_channel_recovers_on_rejected_sms_and_ok_warning() {
     // Пауза простоя при полностью исправном канале.
     for _ in 0..2 {
         modem_list(&listener, std::slice::from_ref(&first));
+        modem_count(&listener, 1);
     }
 
     let second = sms_xml(2, 0, "a", "later_ok");

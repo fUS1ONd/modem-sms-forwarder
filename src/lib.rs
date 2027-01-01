@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod forwarding;
 pub mod hilink;
+mod memory;
 mod secrets;
 mod sms;
 pub mod telegram;

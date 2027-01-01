@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum Outgoing {
+    Sms(Notification),
+    Notice { kind: &'static str, text: String },
+}
+
 struct Shared {
     config: Config,
     depth: AtomicUsize,
@@ -87,7 +92,7 @@ impl crate::Polling {
 
 fn poll(
     shared: &Shared,
-    tx: mpsc::Sender<Notification>,
+    tx: mpsc::Sender<Outgoing>,
     mut modem: hilink::Client<'_>,
     clock: impl Fn() -> Instant,
     mut wait: impl FnMut(Duration) -> bool,
@@ -98,6 +103,7 @@ fn poll(
     };
     let mut full_deadline = clock();
     let mut inbox = Inbox::default();
+    let mut memory = crate::memory::Monitor::default();
     let mut failures = 0u64;
     let mut last_error = None;
     loop {
@@ -105,25 +111,25 @@ fn poll(
         let mut scan = hilink::Scan::default();
         let initial = !inbox.initialized;
         let full = initial || failures > 0 || start >= full_deadline;
-        let result = if full {
-            modem
-                .snapshot(&mut scan, None)
-                .map(|page| Some((page, Timestamp::now(), clock())))
-        } else {
-            modem.latest().and_then(|latest| {
-                if !inbox.changed(latest.as_ref()) {
-                    return Ok(None);
-                }
-                let now = Timestamp::now();
-                let detected = clock();
-                modem
-                    .snapshot(&mut scan, inbox.latest())
-                    .map(|page| Some((page, now, detected)))
-            })
-        };
+        let result = (|| {
+            let changed = full || inbox.changed(modem.latest()?.as_ref());
+            let detected = (Timestamp::now(), clock());
+            let counts = modem.counts()?;
+            if !changed {
+                return Ok((counts, None));
+            }
+            let boundary = if full { None } else { inbox.latest() };
+            let page = modem.snapshot(counts.local, &mut scan, boundary)?;
+            let (now, detected) = if full {
+                (Timestamp::now(), clock())
+            } else {
+                detected
+            };
+            Ok::<_, hilink::Error>((counts, Some((page, now, detected))))
+        })();
         let duration = clock().duration_since(start).as_millis();
-        match result {
-            Ok(Some((page, now, detected))) => {
+        let counts = match result {
+            Ok((counts, Some((page, now, detected)))) => {
                 if full {
                     full_deadline = config.polling.full_deadline(start);
                 }
@@ -143,15 +149,19 @@ fn poll(
                 failures = 0;
                 last_error = None;
                 for item in batch.pending {
-                    if tx.send(item).is_err() {
+                    if tx.send(Outgoing::Sms(item)).is_err() {
                         return;
                     }
                 }
+                Some(counts)
             }
-            Ok(None) => shared.log(
-                "debug",
-                json!({"event": "poll", "result": "unchanged", "duration_ms": duration}),
-            ),
+            Ok((counts, None)) => {
+                shared.log(
+                    "debug",
+                    json!({"event": "poll", "result": "unchanged", "duration_ms": duration}),
+                );
+                Some(counts)
+            }
             Err(error) => {
                 failures = failures.saturating_add(1);
                 if last_error != Some(error.code()) || failures.is_power_of_two() {
@@ -165,6 +175,19 @@ fn poll(
                     );
                 }
                 last_error = Some(error.code());
+                None
+            }
+        };
+        if let Some(counts) = counts {
+            let now = Timestamp::now();
+            let notices = memory.observe(counts, &config.monitoring, |event| {
+                shared.log("info", event)
+            });
+            for (kind, message) in notices {
+                let text = format!("{message}\n{}", format.time(now));
+                if tx.send(Outgoing::Notice { kind, text }).is_err() {
+                    return;
+                }
             }
         }
         let delay = if failures > 0 {
@@ -210,7 +233,7 @@ fn notice(
 
 fn deliver(
     shared: &Shared,
-    rx: mpsc::Receiver<Notification>,
+    rx: mpsc::Receiver<Outgoing>,
     mut send: impl FnMut(&str) -> Result<(), DeliveryError>,
     clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
@@ -221,7 +244,20 @@ fn deliver(
     // Храним отклонённые SMS отдельно до остановки, чтобы они не блокировали очередь и не попали на диск.
     let mut rejected = Vec::new();
     let mut outage = None;
-    for item in rx {
+    for outgoing in rx {
+        let item = match outgoing {
+            Outgoing::Sms(item) => item,
+            Outgoing::Notice { kind, text } => {
+                notice(
+                    shared,
+                    &mut send,
+                    &mut sleep,
+                    &text,
+                    json!({"event":"delivery","type":kind}),
+                );
+                continue;
+            }
+        };
         if shared.config.filters.excludes(&item.sender) {
             shared.depth.fetch_sub(1, Ordering::Relaxed);
             continue;
@@ -370,7 +406,7 @@ mod tests {
             .excluded_senders
             .push("EXCLUDED".into());
         let (tx, rx) = mpsc::channel();
-        tx.send(batch.next().unwrap()).unwrap();
+        tx.send(Outgoing::Sms(batch.next().unwrap())).unwrap();
         let mut tx = Some(tx);
         let mut attempts = Vec::new();
         let mut waits = Vec::new();
@@ -398,7 +434,7 @@ mod tests {
                 if let Some(tx) = tx.take() {
                     shared.depth.fetch_add(2, Ordering::Relaxed);
                     for item in batch.by_ref() {
-                        tx.send(item).unwrap();
+                        tx.send(Outgoing::Sms(item)).unwrap();
                     }
                 }
             },
@@ -470,7 +506,12 @@ mod poll_tests {
                     observations.len() < depths.len()
                 },
             );
-            rx.into_iter().collect()
+            rx.into_iter()
+                .map(|item| match item {
+                    Outgoing::Sms(sms) => sms,
+                    Outgoing::Notice { .. } => panic!("неожиданное уведомление"),
+                })
+                .collect()
         });
         assert_eq!(observations.len(), depths.len());
         for (observed, depth) in observations.into_iter().zip(depths) {
@@ -493,6 +534,7 @@ mod poll_tests {
                 &count(2),
                 &changed,
                 &latest,
+                &count(2),
             ],
             &[1, 3, 3],
         );
@@ -509,7 +551,7 @@ mod poll_tests {
             let clock = Cell::new(items.last().unwrap().detected);
             let retry = items.len() > 1;
             for item in items {
-                tx.send(item).unwrap();
+                tx.send(Outgoing::Sms(item)).unwrap();
             }
             drop(tx);
             let mut messages = Vec::new();
@@ -549,23 +591,28 @@ mod poll_tests {
                 &count(1),
                 &old,
                 &old,
+                &count(1),
                 &head,
                 &count(2),
                 &caught,
                 &head,
+                &count(2),
                 &head,
+                &count(2),
                 &count(3),
                 &full,
             ],
             &[0, 0, 1, 1, 1, 2],
         );
-        assert_eq!(requests.len(), 11);
-        for i in [3, 4, 7, 8] {
+        assert_eq!(requests.len(), 14);
+        for i in [3, 5, 8, 10] {
             assert!(requests[i].body.contains("<ReadCount>1</ReadCount>"));
         }
-        assert!(requests[9].line.contains("sms-count"));
-        assert!(requests[10].body.contains("<ReadCount>50</ReadCount>"));
-        assert!(requests[10].headers.contains("MARK_next9"));
+        for i in [1, 4, 6, 9, 11, 12] {
+            assert!(requests[i].line.contains("sms-count"));
+        }
+        assert!(requests[13].body.contains("<ReadCount>50</ReadCount>"));
+        assert!(requests[13].headers.contains("MARK_next11"));
         assert!(items[0].text.ends_with("item-2"));
         assert!(items[1].text.ends_with("item-3"));
     }

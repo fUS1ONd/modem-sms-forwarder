@@ -690,6 +690,7 @@ fn broken_proxy_is_not_probed_until_the_first_sms() {
     modem_list(&listener, 50, &[]);
     assert_eq!(service.event("sync")["queue_depth"], 0);
     modem_list(&listener, 1, &[]);
+    modem_count(&listener, 0);
     let row = [sms_xml(1, 0, "a", "", "first")];
     modem_list(&listener, 1, &row);
     modem_count(&listener, 1);
@@ -940,6 +941,14 @@ fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
                 stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let (reader, req) = read_http_request(stream).unwrap();
+                if req.request_line == "GET /api/sms/sms-count HTTP/1.1" {
+                    respond_modem(
+                        reader.into_inner(),
+                        200,
+                        "<response><LocalInbox>151</LocalInbox></response>",
+                    );
+                    continue;
+                }
                 assert!(req.body.contains("<ReadCount>1</ReadCount>"));
                 respond_modem(
                     reader.into_inner(),
@@ -985,6 +994,7 @@ fn periodic_sync_finds_a_read_replacement_below_unchanged_head() {
     for (text, depth) in [("before", 0), ("after", 1)] {
         if text == "after" {
             modem_list(&listener, 1, &[sms_xml(2, 1, "test", "", "head")]);
+            modem_count(&listener, 2);
         }
         modem_count(&listener, 2);
         modem_list(
