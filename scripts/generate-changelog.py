@@ -11,27 +11,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
+import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
 PR_MERGE_RE = re.compile(r"^Merge pull request #(\d+) from ([^\s]+)$")
 SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 CONVENTIONAL_RE = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s+(.+)$")
-
-# Порядок разделов синхронизирован с [git].commit_parsers в cliff.toml.
-TYPE_GROUPS: dict[str, str] = {
-    "feat": "<!-- 00 -->Новые возможности",
-    "fix": "<!-- 01 -->Исправления",
-    "perf": "<!-- 02 -->Производительность",
-    "refactor": "<!-- 03 -->Рефакторинг",
-    "docs": "<!-- 04 -->Документация",
-    "test": "<!-- 05 -->Тесты",
-    "build": "<!-- 06 -->Сборка",
-    "ci": "<!-- 07 -->Автоматизация и CI",
-    "style": "<!-- 08 -->Оформление кода",
-    "chore": "<!-- 09 -->Обслуживание",
-    "revert": "<!-- 10 -->Откаты",
-}
+EXPECTED_GIT_CLIFF_VERSION = "2.14.2"
 
 FIELD_SEP = "\x1f"
 RECORD_SEP = "\x1e"
@@ -63,20 +51,81 @@ class TagInfo:
     timestamp: int
 
 
-def run_git(repo: Path, *args: str, stdin_data: str | None = None) -> str:
+def clean_subprocess_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["LANG"] = "C.UTF-8"
+    env["LC_ALL"] = "C.UTF-8"
+    env["TZ"] = "UTC"
+    return env
+
+
+def run_git(
+    repo: Path,
+    *args: str,
+    stdin_data: str | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         input=stdin_data,
+        env=clean_subprocess_env(),
+        text=True,
+        capture_output=True,
+    )
+    if check and proc.returncode != 0:
+        raise ChangelogError(f"Команда git {' '.join(args)} завершилась с кодом {proc.returncode}")
+    return proc
+
+
+def load_type_groups(config_path: Path) -> dict[str, str]:
+    if not config_path.is_file():
+        raise ChangelogError(f"Не найден файл конфигурации: {config_path}")
+    try:
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ChangelogError(f"Не удалось прочитать конфигурацию {config_path}: {exc}") from exc
+    parsers = (data.get("git") or {}).get("commit_parsers")
+    if not isinstance(parsers, list) or not parsers:
+        raise ChangelogError("В конфигурации cliff.toml отсутствует непустой список [git].commit_parsers")
+    type_groups: dict[str, str] = {}
+    for item in parsers:
+        if not isinstance(item, dict):
+            continue
+        pattern = item.get("message")
+        group = item.get("group")
+        if not isinstance(pattern, str) or not isinstance(group, str):
+            continue
+        match = re.fullmatch(r"\^([a-z]+)", pattern)
+        if not match:
+            raise ChangelogError(f"Неподдерживаемый шаблон типа в [git].commit_parsers: {pattern!r}")
+        commit_type = match.group(1)
+        if commit_type in type_groups:
+            raise ChangelogError(f"Дублирующийся тип '{commit_type}' в [git].commit_parsers")
+        type_groups[commit_type] = group
+    if not type_groups:
+        raise ChangelogError("В конфигурации cliff.toml не найдены правила соответствия типов разделам")
+    return type_groups
+
+
+def verify_git_cliff_version() -> None:
+    if shutil.which("git-cliff") is None:
+        raise ChangelogError("Не найден бинарь git-cliff в PATH; установите закреплённую версию из CONTRIBUTING.md")
+    proc = subprocess.run(
+        ["git-cliff", "--version"],
+        env=clean_subprocess_env(),
         text=True,
         capture_output=True,
     )
     if proc.returncode != 0:
-        raise ChangelogError(f"Команда git {' '.join(args)} завершилась с кодом {proc.returncode}")
-    return proc.stdout
+        raise ChangelogError(f"Команда git-cliff --version завершилась с кодом {proc.returncode}")
+    version_line = proc.stdout.strip()
+    expected = f"git-cliff {EXPECTED_GIT_CLIFF_VERSION}"
+    if version_line != expected:
+        raise ChangelogError(f"Ожидалась версия {expected}, найдена: {version_line or 'пустой вывод'}")
 
 
 def ensure_full_history(repo: Path) -> None:
-    shallow = run_git(repo, "rev-parse", "--is-shallow-repository").strip()
+    shallow = run_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip()
     if shallow == "true":
         raise ChangelogError(
             "История Git неполная (shallow clone); получите полную историю (git fetch --unshallow) и повторите запуск"
@@ -86,11 +135,7 @@ def ensure_full_history(repo: Path) -> None:
 def resolve_repo_url(repo: Path, explicit: str | None) -> str:
     if explicit:
         return explicit.rstrip("/")
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "config", "--get", "remote.origin.url"],
-        text=True,
-        capture_output=True,
-    )
+    proc = run_git(repo, "config", "--get", "remote.origin.url", check=False)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise ChangelogError("Не задан remote.origin.url и не передан --repo-url")
     raw = proc.stdout.strip()
@@ -109,31 +154,36 @@ def read_release_tags(repo: Path) -> list[TagInfo]:
             "%(refname:short)",
             "%(objecttype)",
             "%(objectname)",
+            "%(*objecttype)",
             "%(*objectname)",
             "%(taggerdate:unix)",
             "%(*committerdate:unix)",
             "%(committerdate:unix)",
         ]
     )
-    out = run_git(repo, "for-each-ref", f"--format={fmt}", "refs/tags")
+    out = run_git(repo, "for-each-ref", f"--format={fmt}", "refs/tags").stdout
     tags: list[TagInfo] = []
     seen_commits: dict[str, str] = {}
     for line in out.splitlines():
         if not line:
             continue
         parts = line.split(FIELD_SEP)
-        if len(parts) != 7:
+        if len(parts) != 8:
             raise ChangelogError("Не удалось разобрать метаданные тегов Git")
-        name, obj_type, obj_sha, peeled_sha, tagger_ts, peeled_ts, commit_ts = parts
+        name, obj_type, obj_sha, peeled_type, peeled_sha, tagger_ts, peeled_ts, commit_ts = parts
         match = SEMVER_TAG_RE.match(name)
         if not match:
             continue
         if obj_type == "tag":
+            if peeled_type != "commit":
+                raise ChangelogError(f"Тег выпуска {name} должен указывать на коммит, получено: {peeled_type or 'неизвестно'}")
             target_sha = peeled_sha
             raw_ts = tagger_ts or peeled_ts
-        else:
+        elif obj_type == "commit":
             target_sha = obj_sha
             raw_ts = commit_ts
+        else:
+            raise ChangelogError(f"Тег выпуска {name} должен указывать на коммит, получено: {obj_type}")
         if not target_sha or not raw_ts:
             raise ChangelogError(f"Не удалось определить коммит или дату для тега {name}")
         if target_sha in seen_commits:
@@ -161,7 +211,7 @@ def load_commits(repo: Path, shas: list[str]) -> dict[str, CommitInfo]:
         "--no-notes",
         f"--format={fmt}",
         stdin_data="\n".join(shas) + "\n",
-    )
+    ).stdout
     commits: dict[str, CommitInfo] = {}
     for record in raw.split(RECORD_SEP):
         record = record.strip("\n")
@@ -212,12 +262,12 @@ def first_nonempty_line(text: str) -> str:
     return ""
 
 
-def parse_conventional(raw_title: str, label: str) -> tuple[str, str | None, bool, str]:
+def parse_conventional(raw_title: str, label: str, type_groups: dict[str, str]) -> tuple[str, str | None, bool, str]:
     match = CONVENTIONAL_RE.match(raw_title)
     if not match:
         raise ChangelogError(f"Некорректный формат заголовка у {label}: ожидается '<тип>: <результат>'")
     commit_type, scope, breaking_mark, description = match.groups()
-    group = TYPE_GROUPS.get(commit_type)
+    group = type_groups.get(commit_type)
     if group is None:
         raise ChangelogError(f"Неизвестный тип коммита '{commit_type}' у {label}")
     cleaned = description.strip()
@@ -227,7 +277,7 @@ def parse_conventional(raw_title: str, label: str) -> tuple[str, str | None, boo
 
 
 def is_release_branch(source_ref: str) -> bool:
-    return source_ref == "dev" or source_ref.endswith("/dev")
+    return source_ref == "dev" or source_ref.split("/", 1)[-1] == "dev"
 
 
 def build_commit_entry(
@@ -235,8 +285,9 @@ def build_commit_entry(
     raw_title: str,
     pr_number: int | None,
     label: str,
+    type_groups: dict[str, str],
 ) -> dict[str, object]:
-    group, scope, breaking, message = parse_conventional(raw_title, label)
+    group, scope, breaking, message = parse_conventional(raw_title, label, type_groups)
     empty_forge = {
         "username": None,
         "pr_author": None,
@@ -285,9 +336,14 @@ def build_commit_entry(
     }
 
 
-def collect_release_entries(repo: Path, tag: TagInfo, prev_tag: TagInfo | None) -> list[dict[str, object]]:
+def collect_release_entries(
+    repo: Path,
+    tag: TagInfo,
+    prev_tag: TagInfo | None,
+    type_groups: dict[str, str],
+) -> list[dict[str, object]]:
     rev_range = tag.commit_sha if prev_tag is None else f"{prev_tag.commit_sha}..{tag.commit_sha}"
-    shas = [line.strip() for line in run_git(repo, "rev-list", "--topo-order", rev_range).splitlines() if line.strip()]
+    shas = [line.strip() for line in run_git(repo, "rev-list", "--topo-order", rev_range).stdout.splitlines() if line.strip()]
     commits = load_commits(repo, shas)
 
     pr_merges: dict[str, tuple[int, str]] = {}
@@ -307,17 +363,18 @@ def collect_release_entries(repo: Path, tag: TagInfo, prev_tag: TagInfo | None) 
 
     # Сводным считается PR, чья боковая ветка включает хотя бы один другой merge-коммит PR.
     # Выпускным считается PR продвижения ветки dev в main либо с префиксом release:.
+    # Внутренние коммиты любого PR без вложенных PR (включая листовые release:-PR) подавляются.
     excluded_prs: set[str] = set()
+    internal_of_leaf_prs: set[str] = set()
     for sha, (pr_number, source_ref) in pr_merges.items():
         nested_prs = side_branches[sha].intersection(pr_merges)
+        if not nested_prs:
+            internal_of_leaf_prs.update(side_branches[sha])
         title_line = first_nonempty_line(commits[sha].body)
         if nested_prs or is_release_branch(source_ref) or title_line.startswith("release:"):
             excluded_prs.add(sha)
 
     leaf_prs = set(pr_merges) - excluded_prs
-    internal_of_leaf_prs: set[str] = set()
-    for sha in leaf_prs:
-        internal_of_leaf_prs.update(side_branches[sha])
 
     selected: list[tuple[int, str, dict[str, object]]] = []
     for sha in leaf_prs:
@@ -328,7 +385,7 @@ def collect_release_entries(repo: Path, tag: TagInfo, prev_tag: TagInfo | None) 
             raise ChangelogError(
                 f"У PR #{pr_number} ({sha[:7]}) отсутствует описание заголовка в сообщении слияния"
             )
-        entry = build_commit_entry(commit, title, pr_number, f"PR #{pr_number} ({sha[:7]})")
+        entry = build_commit_entry(commit, title, pr_number, f"PR #{pr_number} ({sha[:7]})", type_groups)
         selected.append((commit.committer_ts, sha, entry))
 
     for sha, commit in commits.items():
@@ -338,7 +395,7 @@ def collect_release_entries(repo: Path, tag: TagInfo, prev_tag: TagInfo | None) 
             continue
         if commit.subject.startswith("release:"):
             continue
-        entry = build_commit_entry(commit, commit.subject, None, f"коммита {sha[:7]}")
+        entry = build_commit_entry(commit, commit.subject, None, f"коммита {sha[:7]}", type_groups)
         selected.append((commit.committer_ts, sha, entry))
 
     # Стабильный хронологический порядок от ранних изменений к поздним; SHA снимает ничьи.
@@ -368,12 +425,27 @@ def empty_release_stub(tag: TagInfo) -> dict[str, object]:
     }
 
 
-def build_context(repo: Path, repo_url: str) -> list[dict[str, object]]:
+def build_context(repo: Path, repo_url: str, type_groups: dict[str, str]) -> list[dict[str, object]]:
     tags = read_release_tags(repo)
     releases: list[dict[str, object]] = []
     prev_tag: TagInfo | None = None
     for tag in tags:
-        entries = collect_release_entries(repo, tag, prev_tag)
+        if prev_tag is not None:
+            anc = run_git(
+                repo,
+                "merge-base",
+                "--is-ancestor",
+                tag.commit_sha,
+                prev_tag.commit_sha,
+                check=False,
+            )
+            if anc.returncode == 0:
+                raise ChangelogError(
+                    f"Неоднозначная граница версий: тег {tag.name} указывает на предка {prev_tag.name}"
+                )
+            if anc.returncode != 1:
+                raise ChangelogError(f"Не удалось проверить порядок тегов {prev_tag.name} и {tag.name}")
+        entries = collect_release_entries(repo, tag, prev_tag, type_groups)
         releases.append(
             {
                 "version": tag.name,
@@ -401,8 +473,7 @@ def build_context(repo: Path, repo_url: str) -> list[dict[str, object]]:
 
 
 def render_changelog(context: list[dict[str, object]], config_path: Path, output_path: Path) -> None:
-    if shutil.which("git-cliff") is None:
-        raise ChangelogError("Не найден бинарь git-cliff в PATH; установите закреплённую версию из CONTRIBUTING.md")
+    verify_git_cliff_version()
     if not config_path.is_file():
         raise ChangelogError(f"Не найден файл конфигурации: {config_path}")
 
@@ -413,13 +484,6 @@ def render_changelog(context: list[dict[str, object]], config_path: Path, output
         rendered_path = work_path / "CHANGELOG.md"
         context_path.write_text(json.dumps(context, ensure_ascii=False, sort_keys=True), encoding="utf-8")
 
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": os.environ.get("HOME", ""),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "TZ": "UTC",
-        }
         proc = subprocess.run(
             [
                 "git-cliff",
@@ -431,7 +495,7 @@ def render_changelog(context: list[dict[str, object]], config_path: Path, output
                 "--output",
                 str(rendered_path),
             ],
-            env=env,
+            env=clean_subprocess_env(),
             text=True,
             capture_output=True,
         )
@@ -441,18 +505,10 @@ def render_changelog(context: list[dict[str, object]], config_path: Path, output
             raise ChangelogError("git-cliff сформировал пустой CHANGELOG.md")
 
         # Атомарная замена в той же директории защищает прежний файл от частичной перезаписи.
-        fd, tmp_name = tempfile.mkstemp(dir=output_path.parent, prefix=".CHANGELOG.md.")
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as dst:
-                dst.write(rendered_path.read_bytes())
-                dst.flush()
-                os.fsync(dst.fileno())
-            os.chmod(tmp_path, 0o644)
-            os.replace(tmp_path, output_path)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink()
+        with rendered_path.open("rb") as rendered_file:
+            os.fsync(rendered_file.fileno())
+        os.chmod(rendered_path, 0o644)
+        os.replace(rendered_path, output_path)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -472,7 +528,8 @@ def main(argv: list[str]) -> int:
     try:
         ensure_full_history(repo)
         repo_url = resolve_repo_url(repo, args.repo_url)
-        context = build_context(repo, repo_url)
+        type_groups = load_type_groups(config_path)
+        context = build_context(repo, repo_url, type_groups)
         render_changelog(context, config_path, output_path)
     except ChangelogError as exc:
         print(f"Ошибка генерации CHANGELOG.md: {exc}", file=sys.stderr)

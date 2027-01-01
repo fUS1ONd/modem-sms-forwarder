@@ -150,7 +150,7 @@ def make_pr_merge(repo: Path, target_branch: str, source_branch: str, pr_number:
 
 class ChangelogTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self._tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmp.name)
 
     def tearDown(self) -> None:
@@ -305,10 +305,24 @@ class ChangelogTests(unittest.TestCase):
         self.assertEqual(out.read_bytes(), out_repeat.read_bytes())
 
     def test_shallow_repo_fails_without_modifying_existing_file(self) -> None:
-        source_url = ROOT.as_uri()
+        source_repo = self.tmp_path / "shallow-source"
+        source_repo.mkdir()
+        git_run(source_repo, "init", "-b", "main")
+        make_commit(source_repo, "a.txt", "1\n", "chore: создать проект", "2026-10-01T10:00:00+00:00")
+        make_commit(source_repo, "b.txt", "2\n", "feat: добавить файл", "2026-10-01T11:00:00+00:00")
+        git_run(
+            source_repo,
+            "tag",
+            "-a",
+            "v0.1.0",
+            "-m",
+            "release: v0.1.0",
+            env_extra={"GIT_COMMITTER_DATE": "2026-10-01T11:05:00+00:00"},
+        )
+
         shallow_repo = self.tmp_path / "shallow"
         subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", "main", source_url, str(shallow_repo)],
+            ["git", "clone", "--depth", "1", "--branch", "v0.1.0", source_repo.as_uri(), str(shallow_repo)],
             env=clean_env(),
             check=True,
             capture_output=True,

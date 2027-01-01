@@ -14,3 +14,4 @@ changelog:
 
 verify-changelog:
 	python3 scripts/verify-changelog.py
+	python3 scripts/test_changelog_edge_cases.py
