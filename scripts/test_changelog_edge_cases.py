@@ -147,7 +147,13 @@ class ChangelogEdgeCaseTests(unittest.TestCase):
         make_commit(repo, "app.txt", "1\n", "feat: добавить основную функцию", "2026-10-01T10:00:00+00:00")
 
         git_run(repo, "checkout", "-b", "chore/prepare-v0.1.0")
-        make_commit(repo, "Cargo.toml", "0.1.0\n", "chore: обновить версию в Cargo.toml", "2026-10-01T11:00:00+00:00")
+        make_commit(
+            repo,
+            "Cargo.toml",
+            '[package]\nname = "demo"\nversion = "0.1.0"\n',
+            "chore: обновить версию в Cargo.toml",
+            "2026-10-01T11:00:00+00:00",
+        )
         make_commit(repo, "CHANGELOG.md", "draft\n", "chore: обновить CHANGELOG.md перед выпуском", "2026-10-01T11:05:00+00:00")
         make_pr_merge(
             repo,
