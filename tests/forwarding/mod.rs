@@ -660,24 +660,7 @@ fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
         let row = row.as_array().unwrap();
         assert_eq!(row.len(), 1);
         let button = &row[0];
-        assert_eq!(button["text"], format!("Скопировать {value}"));
-        assert_eq!(button["icon_custom_emoji_id"], "6021445064096486884");
-        assert_eq!(button["copy_text"]["text"], value);
-        assert!(button.get("callback_data").is_none());
-    }
-}
-
-fn assert_copy_buttons_without_icon(payload: &Value, expected: &[&str]) {
-    let keyboard = payload["reply_markup"]["inline_keyboard"]
-        .as_array()
-        .unwrap();
-    assert_eq!(keyboard.len(), expected.len());
-    for (row, &value) in keyboard.iter().zip(expected) {
-        let row = row.as_array().unwrap();
-        assert_eq!(row.len(), 1);
-        let button = &row[0];
-        assert_eq!(button["text"], format!("Скопировать {value}"));
-        assert!(button.get("icon_custom_emoji_id").is_none());
+        assert_eq!(button["text"], format!("📋 Скопировать {value}"));
         assert_eq!(button["copy_text"]["text"], value);
         assert!(button.get("callback_data").is_none());
     }
@@ -769,79 +752,6 @@ fn forwards_digital_codes_with_utf16_entities_copy_buttons_and_no_leaks() {
     assert!(plain_payload.get("entities").is_none());
     assert!(plain_payload.get("reply_markup").is_none());
     assert_eq!(plain_payload["link_preview_options"]["is_disabled"], true);
-}
-
-#[test]
-fn falls_back_without_icon_and_cascades_to_plain_text_when_needed() {
-    // 1. Отказ по icon_custom_emoji_id → повтор с теми же entities и copy_text без иконки.
-    for error_body in [
-        r#"{"ok":false,"error_code":400,"description":"Bad Request: icon_custom_emoji_id is invalid"}"#,
-        r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_ICON_CUSTOM_EMOJI_INVALID"}"#,
-    ] {
-        let (_, requests) = run_single_sms_scenario(
-            "MARKER_bank",
-            "MARKER_Ваш код: 012345",
-            vec![
-                ServerBehavior::Respond {
-                    status: 400,
-                    body: error_body,
-                },
-                ServerBehavior::Respond {
-                    status: 200,
-                    body: r#"{"ok":true}"#,
-                },
-            ],
-            |service| service.delivered(),
-        );
-        assert_eq!(requests.len(), 2);
-        let first: Value = serde_json::from_str(&requests[0].body).unwrap();
-        let second: Value = serde_json::from_str(&requests[1].body).unwrap();
-        assert_eq!(recover_utf16_entities(&first), ["012345"]);
-        assert_copy_buttons(&first, &["012345"]);
-        assert_eq!(first["text"], second["text"]);
-        assert_eq!(recover_utf16_entities(&second), ["012345"]);
-        assert_copy_buttons_without_icon(&second, &["012345"]);
-        assert!(second.get("parse_mode").is_none());
-        assert_eq!(second["link_preview_options"]["is_disabled"], true);
-    }
-
-    // 2. Каскадный fallback: отказ иконки → повтор без иконки → отказ разметки → обычный текст.
-    for markup_error in [
-        r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#,
-        r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
-    ] {
-        let (_, requests) = run_single_sms_scenario(
-            "MARKER_bank",
-            "MARKER_Ваш код: 012345",
-            vec![
-                ServerBehavior::Respond {
-                    status: 400,
-                    body: r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_ICON_CUSTOM_EMOJI_INVALID"}"#,
-                },
-                ServerBehavior::Respond {
-                    status: 400,
-                    body: markup_error,
-                },
-                ServerBehavior::Respond {
-                    status: 200,
-                    body: r#"{"ok":true}"#,
-                },
-            ],
-            |service| service.delivered(),
-        );
-        assert_eq!(requests.len(), 3);
-        let first: Value = serde_json::from_str(&requests[0].body).unwrap();
-        let second: Value = serde_json::from_str(&requests[1].body).unwrap();
-        let third: Value = serde_json::from_str(&requests[2].body).unwrap();
-        assert_copy_buttons(&first, &["012345"]);
-        assert_eq!(recover_utf16_entities(&second), ["012345"]);
-        assert_copy_buttons_without_icon(&second, &["012345"]);
-        assert_eq!(first["text"], third["text"]);
-        assert!(third.get("entities").is_none());
-        assert!(third.get("reply_markup").is_none());
-        assert!(third.get("parse_mode").is_none());
-        assert_eq!(third["link_preview_options"]["is_disabled"], true);
-    }
 }
 
 #[test]
