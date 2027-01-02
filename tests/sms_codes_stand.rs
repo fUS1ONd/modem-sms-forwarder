@@ -57,7 +57,7 @@ fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
     for (row, &value) in keyboard.iter().zip(expected) {
         let row = row.as_array().unwrap();
         assert_eq!(row.len(), 1);
-        assert_eq!(row[0]["text"], format!("📋 Скопировать {value}"));
+        assert_eq!(row[0]["text"], format!("Скопировать {value}"));
         assert_eq!(row[0]["copy_text"]["text"], value);
         assert!(row[0].get("callback_data").is_none());
     }
@@ -237,8 +237,7 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
         let p = &msg["payload"];
         let text = p["text"].as_str().unwrap();
         assert!(
-            text.starts_with(&format!("{sender} · SIM 0012\n"))
-                && text.ends_with(&format!("\n\n{body}")),
+            text.starts_with(&format!("{body}\n\n{sender} · SIM 0012\n")),
             "unexpected text: {text:?}"
         );
         if expected_subs.is_empty() {
@@ -367,7 +366,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     let p0 = &msgs[0]["payload"];
     let t0 = p0["text"].as_str().unwrap();
     assert!(
-        t0.starts_with("Код 999999 🚀 · SIM 0012\n") && t0.ends_with(&format!("\n\n{custom}")),
+        t0.starts_with(&format!("{custom}\n\nКод 999999 🚀 · SIM 0012\n")),
         "unexpected text: {t0:?}"
     );
     assert!(p0.get("parse_mode").is_none());
@@ -381,8 +380,10 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
         let p = &msg["payload"];
         let text = p["text"].as_str().unwrap();
         assert!(
-            text.starts_with(&format!("{} · SIM 0012\n", expected_item.sender))
-                && text.ends_with(&format!("\n\n{}", expected_item.content)),
+            text.starts_with(&format!(
+                "{}\n\n{} · SIM 0012\n",
+                expected_item.content, expected_item.sender
+            )),
             "unexpected text: {text:?}"
         );
         assert!(p.get("parse_mode").is_none());
@@ -394,7 +395,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     let p4 = &msgs[4]["payload"];
     let t4 = p4["text"].as_str().unwrap();
     assert!(
-        t4.starts_with("Код 999999 🚀 · SIM 0012\n") && t4.ends_with(&format!("\n\n{custom}")),
+        t4.starts_with(&format!("{custom}\n\nКод 999999 🚀 · SIM 0012\n")),
         "unexpected text: {t4:?}"
     );
     assert!(p4.get("parse_mode").is_none());

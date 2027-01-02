@@ -328,7 +328,7 @@ fn build_markup_fields(
         .iter()
         .map(|value| {
             [InlineKeyboardButtonPayload {
-                text: format!("📋 Скопировать {value}"),
+                text: format!("Скопировать {value}"),
                 copy_text: CopyTextButtonPayload {
                     text: value.clone(),
                 },

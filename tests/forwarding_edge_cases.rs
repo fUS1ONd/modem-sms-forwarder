@@ -508,7 +508,12 @@ fn snapshot_rejects_duplicate_indices_and_excess_records_without_completing_init
     let reqs = tg_handle.join().unwrap();
     assert_eq!(reqs.len(), 1);
     let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
-    assert!(body["text"].as_str().unwrap().ends_with("MARKER_valid"));
+    assert!(
+        body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("MARKER_valid\n\n")
+    );
 }
 
 #[test]
@@ -582,7 +587,7 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(second_text.ends_with("MARKER_recovered"));
+    assert!(second_text.starts_with("MARKER_recovered\n\n"));
 }
 
 #[test]
@@ -650,7 +655,7 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(second_text.ends_with("MARKER_second"));
+    assert!(second_text.starts_with("MARKER_second\n\n"));
 }
 
 fn sync_fixture() -> (
@@ -1001,7 +1006,7 @@ fn burst_stops_at_previous_head_and_delivers_across_pages_in_modem_order() {
             body["text"]
                 .as_str()
                 .unwrap()
-                .ends_with(&format!("MARKER_{}", i + 101))
+                .starts_with(&format!("MARKER_{}\n\n", i + 101))
         );
     }
 }
