@@ -30,6 +30,7 @@ pub const TEST_MESSAGE: &str =
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const COPY_BUTTON_ICON_CUSTOM_EMOJI_ID: &str = "6021445064096486884";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryError {
@@ -83,6 +84,8 @@ struct ReplyMarkupPayload {
 #[derive(Serialize)]
 struct InlineKeyboardButtonPayload {
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon_custom_emoji_id: Option<&'static str>,
     copy_text: CopyTextButtonPayload,
 }
 
@@ -96,7 +99,15 @@ struct LinkPreviewOptions {
     is_disabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkupMode {
+    WithIcon,
+    WithoutIcon,
+    PlainText,
+}
+
 enum SendAttemptError {
+    ButtonIconRejected,
     MarkupRejected,
     Delivery(DeliveryError),
 }
@@ -255,6 +266,19 @@ fn is_message_rejection(description: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn is_button_icon_rejection(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    [
+        "icon_custom_emoji_id",
+        "custom_emoji",
+        "custom emoji",
+        "button_icon",
+        "button icon",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn is_markup_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     if [
@@ -284,19 +308,30 @@ fn is_markup_rejection(description: &str) -> bool {
         })
 }
 
+fn has_markup(markup: Option<&MessageMarkup>) -> bool {
+    markup.is_some_and(|m| !m.entities.is_empty() && !m.copy_buttons.is_empty())
+}
+
 fn classify_send_attempt(
     status: u16,
     body: &[u8],
-    allow_markup_fallback: bool,
+    mode: MarkupMode,
 ) -> Result<(), SendAttemptError> {
-    if allow_markup_fallback && status == 400 {
+    if mode != MarkupMode::PlainText && status == 400 {
         let parsed: Option<TelegramResponse> = serde_json::from_slice(body).ok();
         if let Some(resp) = parsed
             && !resp.ok
             && resp.error_code == Some(400)
-            && resp.description.as_deref().is_some_and(is_markup_rejection)
+            && let Some(description) = resp.description.as_deref()
         {
-            return Err(SendAttemptError::MarkupRejected);
+            // Проверяем отказ по иконке до общей проверки разметки: ошибки вида BUTTON_ICON_*
+            // содержат префикс button_ и иначе сразу сбросили бы всю разметку и кнопки.
+            if mode == MarkupMode::WithIcon && is_button_icon_rejection(description) {
+                return Err(SendAttemptError::ButtonIconRejected);
+            }
+            if is_markup_rejection(description) {
+                return Err(SendAttemptError::MarkupRejected);
+            }
         }
     }
     classify_response(status, body).map_err(SendAttemptError::Delivery)
@@ -304,6 +339,7 @@ fn classify_send_attempt(
 
 fn build_markup_fields(
     markup: Option<&MessageMarkup>,
+    include_button_icon: bool,
 ) -> (
     Option<Vec<MessageEntityPayload>>,
     Option<ReplyMarkupPayload>,
@@ -328,7 +364,9 @@ fn build_markup_fields(
         .iter()
         .map(|value| {
             [InlineKeyboardButtonPayload {
-                text: format!("📋 Скопировать {value}"),
+                text: format!("Скопировать {value}"),
+                icon_custom_emoji_id: include_button_icon
+                    .then_some(COPY_BUTTON_ICON_CUSTOM_EMOJI_ID),
                 copy_text: CopyTextButtonPayload {
                     text: value.clone(),
                 },
@@ -486,17 +524,26 @@ impl Client {
         text: &str,
         markup: Option<&MessageMarkup>,
     ) -> Result<(), DeliveryError> {
-        match self.send_once(text, markup) {
-            Ok(()) => Ok(()),
-            Err(SendAttemptError::MarkupRejected) => {
-                // Единственный переход к обычному тексту без entities и reply_markup.
-                match self.send_once(text, None) {
-                    Ok(()) => Ok(()),
-                    Err(SendAttemptError::Delivery(err)) => Err(err),
-                    Err(SendAttemptError::MarkupRejected) => Err(DeliveryError::RequestRejected),
-                }
+        let mut mode = if has_markup(markup) {
+            MarkupMode::WithIcon
+        } else {
+            MarkupMode::PlainText
+        };
+        // Строго монотонный переход без зацикливания: WithIcon -> WithoutIcon -> PlainText.
+        loop {
+            match self.send_once(text, markup, mode) {
+                Ok(()) => return Ok(()),
+                Err(SendAttemptError::ButtonIconRejected) => match mode {
+                    MarkupMode::WithIcon => mode = MarkupMode::WithoutIcon,
+                    MarkupMode::WithoutIcon => mode = MarkupMode::PlainText,
+                    MarkupMode::PlainText => return Err(DeliveryError::ChannelUnavailable),
+                },
+                Err(SendAttemptError::MarkupRejected) => match mode {
+                    MarkupMode::WithIcon | MarkupMode::WithoutIcon => mode = MarkupMode::PlainText,
+                    MarkupMode::PlainText => return Err(DeliveryError::ChannelUnavailable),
+                },
+                Err(SendAttemptError::Delivery(err)) => return Err(err),
             }
-            Err(SendAttemptError::Delivery(err)) => Err(err),
         }
     }
 
@@ -504,10 +551,19 @@ impl Client {
         &mut self,
         text: &str,
         markup: Option<&MessageMarkup>,
+        mode: MarkupMode,
     ) -> Result<(), SendAttemptError> {
         self.sent.store(false, Ordering::Release);
-        let (entities, reply_markup) = build_markup_fields(markup);
-        let allow_markup_fallback = entities.is_some() || reply_markup.is_some();
+        let (effective_mode, entities, reply_markup) = if mode == MarkupMode::PlainText {
+            (MarkupMode::PlainText, None, None)
+        } else {
+            let fields = build_markup_fields(markup, mode == MarkupMode::WithIcon);
+            if fields.0.is_some() || fields.1.is_some() {
+                (mode, fields.0, fields.1)
+            } else {
+                (MarkupMode::PlainText, None, None)
+            }
+        };
         let payload = SendMessagePayload {
             chat_id: self.chat_id,
             text,
@@ -517,8 +573,8 @@ impl Client {
         };
         let body = match serde_json::to_string(&payload) {
             Ok(body) => body,
-            Err(_) if allow_markup_fallback => {
-                return self.send_once(text, None);
+            Err(_) if effective_mode != MarkupMode::PlainText => {
+                return Err(SendAttemptError::MarkupRejected);
             }
             Err(_) => return Err(SendAttemptError::Delivery(DeliveryError::RequestRejected)),
         };
@@ -542,13 +598,49 @@ impl Client {
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
             .map_err(|_| SendAttemptError::Delivery(DeliveryError::ResponseLost))?;
-        classify_send_attempt(status, &bytes, allow_markup_fallback)
+        classify_send_attempt(status, &bytes, effective_mode)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_button_icon_rejections_without_false_positives() {
+        for desc in [
+            "Bad Request: BUTTON_ICON_CUSTOM_EMOJI_INVALID",
+            "Bad Request: BUTTON_ICON_INVALID",
+            "Bad Request: icon_custom_emoji_id is invalid",
+            "Bad Request: invalid icon_custom_emoji field",
+            "Bad Request: custom_emoji_id is not allowed",
+            "Bad Request: custom emoji identifier is invalid",
+            "Bad Request: button icon is not supported",
+        ] {
+            assert!(
+                is_button_icon_rejection(desc),
+                "expected button icon rejection: {desc}"
+            );
+        }
+        for desc in [
+            "Bad Request: ENTITY_BOUNDS_INVALID",
+            "Bad Request: BUTTON_COPY_TEXT_INVALID",
+            "Bad Request: invalid copy_text field",
+            "Bad Request: can't parse entities",
+            "Bad Request: reply_markup is invalid",
+            "Bad Request: inline keyboard button text is empty",
+            "Bad Request: chat not found",
+            "Bad Request: PEER_ID_INVALID",
+            "Bad Request: MESSAGE IS TOO LONG",
+            "Bad Request: message text is empty",
+            "Forbidden: bot was blocked by the user",
+        ] {
+            assert!(
+                !is_button_icon_rejection(desc),
+                "unexpected button icon rejection: {desc}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_markup_and_keyboard_rejections_without_false_positives() {
@@ -584,7 +676,9 @@ mod tests {
     }
 
     #[test]
-    fn classifies_http_400_markup_rejection_only_when_fallback_allowed() {
+    fn classifies_http_400_icon_and_markup_rejections_by_mode() {
+        let icon_err = br#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_ICON_CUSTOM_EMOJI_INVALID"}"#;
+        let bare_icon_err = br#"{"ok":false,"error_code":400,"description":"Bad Request: icon_custom_emoji_id is invalid"}"#;
         let entity_err =
             br#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
         let copy_err = br#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#;
@@ -592,32 +686,62 @@ mod tests {
             br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
         let missing_desc = br#"{"ok":false,"error_code":400}"#;
 
+        // С иконкой ошибка иконки (даже с префиксом BUTTON_ICON_) классифицируется раньше MarkupRejected.
         assert!(matches!(
-            classify_send_attempt(400, entity_err, true),
+            classify_send_attempt(400, icon_err, MarkupMode::WithIcon),
+            Err(SendAttemptError::ButtonIconRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, bare_icon_err, MarkupMode::WithIcon),
+            Err(SendAttemptError::ButtonIconRejected)
+        ));
+        // Без иконки повторная ошибка иконки не запускает новый повтор с разметкой.
+        assert!(matches!(
+            classify_send_attempt(400, icon_err, MarkupMode::WithoutIcon),
             Err(SendAttemptError::MarkupRejected)
         ));
         assert!(matches!(
-            classify_send_attempt(400, copy_err, true),
-            Err(SendAttemptError::MarkupRejected)
-        ));
-        assert!(matches!(
-            classify_send_attempt(400, entity_err, false),
+            classify_send_attempt(400, bare_icon_err, MarkupMode::WithoutIcon),
             Err(SendAttemptError::Delivery(
                 DeliveryError::ChannelUnavailable
             ))
         ));
         assert!(matches!(
-            classify_send_attempt(400, chat_err, true),
+            classify_send_attempt(400, icon_err, MarkupMode::PlainText),
             Err(SendAttemptError::Delivery(
                 DeliveryError::ChannelUnavailable
             ))
         ));
         assert!(matches!(
-            classify_send_attempt(400, missing_desc, true),
+            classify_send_attempt(400, entity_err, MarkupMode::WithIcon),
+            Err(SendAttemptError::MarkupRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, entity_err, MarkupMode::WithoutIcon),
+            Err(SendAttemptError::MarkupRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, copy_err, MarkupMode::WithIcon),
+            Err(SendAttemptError::MarkupRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, entity_err, MarkupMode::PlainText),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, chat_err, MarkupMode::WithIcon),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, missing_desc, MarkupMode::WithIcon),
             Err(SendAttemptError::Delivery(DeliveryError::ResponseLost))
         ));
         assert!(matches!(
-            classify_send_attempt(200, entity_err, true),
+            classify_send_attempt(200, entity_err, MarkupMode::WithIcon),
             Err(SendAttemptError::Delivery(
                 DeliveryError::ChannelUnavailable
             ))
@@ -626,22 +750,28 @@ mod tests {
             classify_send_attempt(
                 429,
                 br#"{"ok":false,"error_code":429,"parameters":{"retry_after":5}}"#,
-                true
+                MarkupMode::WithIcon
             ),
             Err(SendAttemptError::Delivery(DeliveryError::RateLimited {
                 retry_after: Some(5)
             }))
         ));
         assert!(matches!(
-            classify_send_attempt(502, b"bad gateway", true),
+            classify_send_attempt(502, b"bad gateway", MarkupMode::WithIcon),
             Err(SendAttemptError::Delivery(
                 DeliveryError::ChannelUnavailable
             ))
         ));
     }
 
-    #[test]
-    fn fallback_resets_sent_flag_before_second_attempt() {
+    fn spawn_scripted_client_fixture(
+        responses: Vec<(u16, &'static str)>,
+        drop_proxy_on_attempt: Option<usize>,
+    ) -> (
+        Client,
+        std::thread::JoinHandle<Vec<serde_json::Value>>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::{TcpListener, TcpStream},
@@ -673,48 +803,52 @@ mod tests {
                 .unwrap(),
         );
 
+        let total_connections = responses.len() + usize::from(drop_proxy_on_attempt.is_some());
         let tg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let tg_port = tg_listener.local_addr().unwrap().port();
         let tg_handle = thread::spawn(move || {
-            let (stream, _) = tg_listener.accept().unwrap();
-            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, stream);
-            let mut reader = BufReader::new(&mut tls);
-            let mut content_len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() {
-                    break;
+            let mut captured = Vec::new();
+            for (status, resp_body) in responses {
+                let (stream, _) = tg_listener.accept().unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                let mut reader = BufReader::new(&mut tls);
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
                 }
-                if let Some((k, v)) = line.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    content_len = v.trim().parse().unwrap_or(0);
-                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                captured.push(serde_json::from_slice(&body).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).unwrap();
+                reader.get_mut().flush().unwrap();
             }
-            let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body).unwrap();
-            let resp_body = r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                resp_body.len()
-            );
-            reader.get_mut().write_all(resp.as_bytes()).unwrap();
-            reader.get_mut().flush().unwrap();
+            captured
         });
 
-        // Прокси пропускает 1-е соединение и обрывает 2-е до отправки HTTP-байтов.
         let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_port = proxy_listener.local_addr().unwrap().port();
         let proxy_handle = thread::spawn(move || {
-            for attempt in 0..2 {
+            for attempt in 0..total_connections {
                 let (mut client, _) = proxy_listener.accept().unwrap();
                 let mut head = [0u8; 2];
                 client.read_exact(&mut head).unwrap();
                 let mut methods = vec![0u8; head[1] as usize];
                 client.read_exact(&mut methods).unwrap();
-                if attempt == 1 {
+                if drop_proxy_on_attempt == Some(attempt) {
                     drop(client);
                     break;
                 }
@@ -746,7 +880,7 @@ mod tests {
             socks5_proxy: format!("socks5h://127.0.0.1:{proxy_port}"),
         };
         let secrets = Secrets::parse("TELEGRAM_BOT_TOKEN=123:marker_tok").unwrap();
-        let mut client = Client::with(
+        let client = Client::with(
             &cfg,
             &secrets,
             &format!("https://telegram.test.invalid:{tg_port}"),
@@ -755,18 +889,88 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        let markup = MessageMarkup {
+        (client, tg_handle, proxy_handle)
+    }
+
+    fn sample_markup() -> MessageMarkup {
+        MessageMarkup {
             entities: vec![crate::sms_codes::CodeEntity {
                 offset: 5,
                 length: 6,
             }],
             copy_buttons: vec!["012345".into()],
-        };
+        }
+    }
+
+    #[test]
+    fn send_with_markup_falls_back_icon_then_plain_without_looping() {
+        let (mut client, tg_handle, proxy_handle) = spawn_scripted_client_fixture(
+            vec![
+                (
+                    400,
+                    r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_ICON_CUSTOM_EMOJI_INVALID"}"#,
+                ),
+                (
+                    400,
+                    r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#,
+                ),
+                (
+                    400,
+                    r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_ICON_INVALID"}"#,
+                ),
+            ],
+            None,
+        );
         let err = client
-            .send_with_markup("Код: 012345", Some(&markup))
+            .send_with_markup("Код: 012345", Some(&sample_markup()))
             .unwrap_err();
+        let captured = tg_handle.join().unwrap();
         proxy_handle.join().unwrap();
-        tg_handle.join().unwrap();
+
         assert_eq!(err, DeliveryError::ChannelUnavailable);
+        assert_eq!(captured.len(), 3);
+        let first_btn = &captured[0]["reply_markup"]["inline_keyboard"][0][0];
+        assert_eq!(first_btn["text"], "Скопировать 012345");
+        assert_eq!(
+            first_btn["icon_custom_emoji_id"],
+            COPY_BUTTON_ICON_CUSTOM_EMOJI_ID
+        );
+        let second_btn = &captured[1]["reply_markup"]["inline_keyboard"][0][0];
+        assert_eq!(second_btn["text"], "Скопировать 012345");
+        assert!(second_btn.get("icon_custom_emoji_id").is_none());
+        assert_eq!(second_btn["copy_text"]["text"], "012345");
+        assert!(captured[1].get("entities").is_some());
+        assert!(captured[2].get("entities").is_none());
+        assert!(captured[2].get("reply_markup").is_none());
+    }
+
+    #[test]
+    fn fallback_resets_sent_flag_before_second_attempt() {
+        for (first_error, expect_icon_on_first) in [
+            (
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#,
+                true,
+            ),
+            (
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: icon_custom_emoji_id is invalid"}"#,
+                true,
+            ),
+        ] {
+            let (mut client, tg_handle, proxy_handle) =
+                spawn_scripted_client_fixture(vec![(400, first_error)], Some(1));
+            let err = client
+                .send_with_markup("Код: 012345", Some(&sample_markup()))
+                .unwrap_err();
+            let captured = tg_handle.join().unwrap();
+            proxy_handle.join().unwrap();
+            assert_eq!(err, DeliveryError::ChannelUnavailable);
+            assert_eq!(captured.len(), 1);
+            let btn = &captured[0]["reply_markup"]["inline_keyboard"][0][0];
+            assert_eq!(btn["text"], "Скопировать 012345");
+            assert_eq!(
+                btn.get("icon_custom_emoji_id").is_some(),
+                expect_icon_on_first
+            );
+        }
     }
 }
