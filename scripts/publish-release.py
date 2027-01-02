@@ -28,7 +28,6 @@ REGISTRY_HOST_RE = re.compile(r"^([a-z0-9.-]+)(?::([0-9]{1,5}))?$")
 REPO_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 WWW_AUTH_PARAM_AT_RE = re.compile(r'([a-zA-Z0-9_-]+)=("([^"]*)"|([^\s,]+))')
 SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s/\\]+)$")
-LINK_HEADER_RE = re.compile(r"<([^>]+)>\s*;\s*([^,]*?)\brel=\"?next\"?")
 
 PROJECT_NAME = "modem-sms-forwarder"
 TARGET_ARCHES = ("amd64", "arm64")
@@ -325,18 +324,7 @@ def validate_local_kit(archives_dir: Path, release_notes_file: Path, tag: str) -
                 f"Несовпадение контрольной суммы для {name}: ожидалось {checksums[name]}, получено {actual}",
             )
 
-    try:
-        notes_stat = os.lstat(release_notes_file)
-    except FileNotFoundError as exc:
-        raise PublishError(STAGE_KIT, "Файл с разделом CHANGELOG не найден") from exc
-    except OSError as exc:
-        raise PublishError(STAGE_KIT, f"Не удалось проверить файл с разделом CHANGELOG: {exc.strerror or 'ошибка'}") from exc
-    if stat.S_ISLNK(notes_stat.st_mode):
-        raise PublishError(STAGE_KIT, "Файл с разделом CHANGELOG не должен быть символической ссылкой")
-    if not stat.S_ISREG(notes_stat.st_mode):
-        raise PublishError(STAGE_KIT, "Файл с разделом CHANGELOG должен быть обычным файлом")
-    if notes_stat.st_size == 0:
-        raise PublishError(STAGE_KIT, "Файл с разделом CHANGELOG пуст")
+    validate_regular_nonempty(release_notes_file, "с разделом CHANGELOG")
     try:
         release_notes = release_notes_file.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError) as exc:
@@ -415,14 +403,16 @@ def http_request(
                 raise PublishError(stage, "Превышен допустимый размер HTTP-ответа")
             return status, resp_headers, body
     except urllib.error.HTTPError as exc:
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        code = exc.code
         try:
-            body = exc.read(min(max_body, 1024 * 1024) + 1)
-        except (OSError, http.client.HTTPException):
-            body = b""
-        exc.close()
-        return code, resp_headers, body
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            code = exc.code
+            try:
+                body = exc.read(min(max_body, 1024 * 1024) + 1)
+            except (OSError, http.client.HTTPException):
+                body = b""
+            return code, resp_headers, body
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         safe_reason = sanitize_text(str(exc), secrets)
         raise PublishError(stage, f"Сетевая ошибка при обращении к сервису: {safe_reason}") from exc
@@ -652,6 +642,33 @@ def check_digest_header(resp_headers: dict[str, str], expected_digest: str, labe
         )
 
 
+def verify_platform_manifests(
+    client: RegistryClient,
+    repo_path: str,
+    platforms: dict[str, str],
+) -> None:
+    for platform in REQUIRED_PLATFORMS:
+        platform_digest = platforms[platform]
+        status, resp_headers, platform_raw = client.request(
+            "GET",
+            f"/v2/{repo_path}/manifests/{platform_digest}",
+            {"Accept": PLATFORM_MANIFEST_ACCEPT},
+        )
+        if status != 200:
+            raise PublishError(
+                STAGE_GHCR,
+                f"Манифест платформы {platform} ({platform_digest}) недоступен в GHCR (HTTP {status})",
+            )
+        platform_actual = sha256_digest(platform_raw)
+        if platform_actual != platform_digest:
+            raise PublishError(
+                STAGE_GHCR,
+                f"Digest манифеста платформы {platform} не совпадает с ожидаемым: "
+                f"ожидался {platform_digest}, получен {platform_actual}",
+            )
+        check_digest_header(resp_headers, platform_actual, f"платформы {platform}")
+
+
 def promote_registry_index(
     ghcr_url: str,
     image: str,
@@ -678,6 +695,7 @@ def promote_registry_index(
     check_digest_header(resp_headers, computed, f"digest {digest}")
     payload, platforms = parse_index_manifest(raw_index, digest, f"по digest {digest}")
     put_content_type = resolve_put_content_type(resp_headers, payload, f"по digest {digest}")
+    verify_platform_manifests(client, repo_path, platforms)
 
     tag_path = f"/v2/{repo_path}/manifests/{urllib.parse.quote(tag, safe='')}"
     status, resp_headers, existing_raw = client.request("GET", tag_path, {"Accept": OCI_INDEX_ACCEPT})
@@ -723,27 +741,7 @@ def promote_registry_index(
             f"Digest индекса по тегу {tag} не совпадает с ожидаемым: ожидался {digest}, получен {verified_digest}",
         )
     _, verified_platforms = parse_index_manifest(verified_raw, digest, f"тега {tag}")
-
-    for platform in REQUIRED_PLATFORMS:
-        platform_digest = verified_platforms[platform]
-        status, resp_headers, platform_raw = client.request(
-            "GET",
-            f"/v2/{repo_path}/manifests/{platform_digest}",
-            {"Accept": PLATFORM_MANIFEST_ACCEPT},
-        )
-        if status != 200:
-            raise PublishError(
-                STAGE_GHCR,
-                f"Манифест платформы {platform} ({platform_digest}) недоступен в GHCR (HTTP {status})",
-            )
-        platform_actual = sha256_digest(platform_raw)
-        if platform_actual != platform_digest:
-            raise PublishError(
-                STAGE_GHCR,
-                f"Digest манифеста платформы {platform} не совпадает с ожидаемым: "
-                f"ожидался {platform_digest}, получен {platform_actual}",
-            )
-        check_digest_header(resp_headers, platform_actual, f"платформы {platform}")
+    verify_platform_manifests(client, repo_path, verified_platforms)
 
     return RegistryResult(
         image=client.image,
@@ -851,10 +849,36 @@ def fetch_release_by_tag(client: GitHubClient) -> dict[str, Any] | None:
 
 def parse_next_link(link_header: str) -> str | None:
     for part in link_header.split(","):
-        match = LINK_HEADER_RE.search(part)
-        if match:
-            return match.group(1).strip()
+        match = re.match(r"\s*<([^>]+)>\s*;(.*)$", part)
+        if not match:
+            continue
+        url = match.group(1).strip()
+        for param in match.group(2).split(";"):
+            param = param.strip()
+            if "=" not in param:
+                continue
+            key, value = param.split("=", 1)
+            if key.strip().lower() != "rel":
+                continue
+            rel_value = value.strip().strip('"').strip("'").lower()
+            if rel_value == "next":
+                return url
     return None
+
+
+def validate_github_origin_url(client: GitHubClient, url: str, label: str) -> str:
+    base_parsed = urllib.parse.urlparse(client.base_url)
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise PublishError(STAGE_RELEASE, f"Некорректный URL {label}")
+    if parsed.username is not None or parsed.password is not None:
+        raise PublishError(STAGE_RELEASE, f"URL {label} не должен содержать учётные данные")
+    base_scheme = base_parsed.scheme.lower()
+    if base_scheme == "https" and parsed.scheme.lower() != "https":
+        raise PublishError(STAGE_RELEASE, f"Запрещён переход с https на http для {label}")
+    if (parsed.scheme.lower(), parsed.netloc.lower()) != (base_scheme, base_parsed.netloc.lower()):
+        raise PublishError(STAGE_RELEASE, f"{label} должен указывать на тот же origin, что и GitHub API")
+    return url
 
 
 def list_releases(client: GitHubClient) -> list[dict[str, Any]]:
@@ -881,7 +905,7 @@ def list_releases(client: GitHubClient) -> list[dict[str, Any]]:
         next_link = parse_next_link(headers.get("link", ""))
         if not next_link:
             return releases
-        url = next_link
+        url = validate_github_origin_url(client, next_link, "URL следующей страницы релизов")
     raise PublishError(STAGE_RELEASE, "Превышено допустимое число страниц списка релизов GitHub API")
 
 
@@ -892,14 +916,14 @@ def resolve_release_state(
     if rel is not None:
         return classify_release(rel)
     matching = [item for item in list_releases(client) if item.get("tag_name") == client.tag]
-    drafts = [item for item in matching if item.get("draft") is True]
     published = [item for item in matching if item.get("draft") is False]
-    if drafts:
-        drafts.sort(key=_release_sort_key)
-        return "draft", drafts[0]
+    drafts = [item for item in matching if item.get("draft") is True]
     if published:
         published.sort(key=_release_sort_key)
         return "published", published[0]
+    if drafts:
+        drafts.sort(key=_release_sort_key)
+        return "draft", drafts[0]
     return None
 
 
@@ -937,8 +961,23 @@ def download_asset(client: GitHubClient, asset: dict[str, Any]) -> bytes | None:
     url = asset_download_url(asset)
     if url is None:
         return None
+    base_parsed = urllib.parse.urlparse(client.base_url)
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise PublishError(STAGE_RELEASE, "Некорректный URL ассета GitHub Release")
+    if parsed.username is not None or parsed.password is not None:
+        raise PublishError(STAGE_RELEASE, "URL ассета GitHub Release не должен содержать учётные данные")
+    if base_parsed.scheme.lower() == "https" and parsed.scheme.lower() != "https":
+        raise PublishError(STAGE_RELEASE, "Запрещён переход с https на http при скачивании ассета")
     name = asset.get("name") if isinstance(asset.get("name"), str) else "без имени"
     headers = client.api_headers("application/octet-stream")
+    if (parsed.scheme.lower(), parsed.netloc.lower()) != (
+        base_parsed.scheme.lower(),
+        base_parsed.netloc.lower(),
+    ):
+        for key in list(headers.keys()):
+            if key.lower() == "authorization":
+                del headers[key]
     status, _, body = client.request(
         "GET",
         url,
@@ -1011,7 +1050,10 @@ def verify_release_assets(
             )
         url = asset_download_url(asset)
         if url is None:
-            continue
+            raise PublishError(
+                STAGE_RELEASE,
+                f"{prefix}у ассета {name} в {label} отсутствует URL для скачивания",
+            )
         data = download_asset(client, asset)
         if data is None:
             raise PublishError(
@@ -1241,7 +1283,7 @@ def publish_draft_release(
             f"Не удалось опубликовать GitHub Release {release_id} (HTTP {status})",
         )
     published = parse_json_object(resp_body, "опубликованного релиза GitHub")
-    if published.get("draft") is True:
+    if published.get("draft") is not False:
         raise PublishError(STAGE_RELEASE, "GitHub Release остался черновиком после публикации")
     return published
 
@@ -1249,8 +1291,39 @@ def publish_draft_release(
 def release_html_url(client: GitHubClient, rel: dict[str, Any]) -> str:
     html_url = rel.get("html_url")
     if isinstance(html_url, str) and html_url.strip():
-        return html_url.strip()
+        cleaned = html_url.strip()
+        parsed = urllib.parse.urlparse(cleaned)
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise PublishError(STAGE_RELEASE, "Некорректный URL GitHub Release в ответе API")
+        return cleaned
     return f"https://github.com/{client.repo}/releases/tag/{client.tag}"
+
+
+def _verify_published_release(
+    client: GitHubClient,
+    rel: dict[str, Any],
+    body: str,
+    kit: LocalKit,
+    tag: str,
+) -> ReleaseResult:
+    actual_body = rel.get("body")
+    if not isinstance(actual_body, str) or normalize_text(actual_body) != normalize_text(body):
+        raise PublishError(
+            STAGE_RELEASE,
+            f"Конфликт: опубликованный GitHub Release для тега {tag} уже существует "
+            "с другим описанием; перезапись запрещена",
+        )
+    verify_release_assets(client, rel, kit, published=True)
+    return ReleaseResult(
+        release_id=release_id_of(rel),
+        html_url=release_html_url(client, rel),
+        idempotent=True,
+    )
 
 
 def publish_github_release(
@@ -1269,20 +1342,7 @@ def publish_github_release(
 
     state = resolve_release_state(client)
     if state is not None and state[0] == "published":
-        rel = state[1]
-        actual_body = rel.get("body")
-        if not isinstance(actual_body, str) or normalize_text(actual_body) != normalize_text(body):
-            raise PublishError(
-                STAGE_RELEASE,
-                f"Конфликт: опубликованный GitHub Release для тега {tag} уже существует "
-                "с другим описанием; перезапись запрещена",
-            )
-        verify_release_assets(client, rel, kit, published=True)
-        return ReleaseResult(
-            release_id=release_id_of(rel),
-            html_url=release_html_url(client, rel),
-            idempotent=True,
-        )
+        return _verify_published_release(client, state[1], body, kit, tag)
 
     draft: dict[str, Any] | None = state[1] if state is not None else None
     if draft is None:
@@ -1295,20 +1355,7 @@ def publish_github_release(
                 if state is None:
                     continue
                 if state[0] == "published":
-                    rel = state[1]
-                    actual_body = rel.get("body")
-                    if not isinstance(actual_body, str) or normalize_text(actual_body) != normalize_text(body):
-                        raise PublishError(
-                            STAGE_RELEASE,
-                            f"Конфликт: опубликованный GitHub Release для тега {tag} уже существует "
-                            "с другим описанием; перезапись запрещена",
-                        )
-                    verify_release_assets(client, rel, kit, published=True)
-                    return ReleaseResult(
-                        release_id=release_id_of(rel),
-                        html_url=release_html_url(client, rel),
-                        idempotent=True,
-                    )
+                    return _verify_published_release(client, state[1], body, kit, tag)
                 draft = state[1]
                 break
             if draft is None:
@@ -1327,8 +1374,14 @@ def publish_github_release(
     verify_release_assets(client, reloaded, kit, published=False)
 
     published = publish_draft_release(client, release_id, body)
+    published_id = published.get("id")
+    result_id = (
+        published_id
+        if isinstance(published_id, int) and not isinstance(published_id, bool)
+        else release_id
+    )
     return ReleaseResult(
-        release_id=release_id_of(published) if isinstance(published.get("id"), int) else release_id,
+        release_id=result_id,
         html_url=release_html_url(client, published),
         idempotent=False,
     )
@@ -1391,8 +1444,8 @@ def format_success_summary(result: dict[str, Any]) -> str:
         f"- Комплект архивов: проверены 4 архива и `SHA256SUMS`\n"
         f"- Образ GHCR по тегу: `{md_inline(result['registry_tag_ref'])}`\n"
         f"- Образ GHCR по digest: `{md_inline(result['registry_digest_ref'])}`\n"
-        f"- Пакет GHCR: {result['ghcr_package_url']}\n"
-        f"- GitHub Release: {result['release_url']}\n"
+        f"- Пакет GHCR: {md_inline(result['ghcr_package_url'])}\n"
+        f"- GitHub Release: {md_inline(result['release_url'])}\n"
     )
 
 
@@ -1518,7 +1571,7 @@ def main(argv: list[str]) -> int:
             try:
                 write_text_file(
                     summary_output_path,
-                    format_failure_summary(args.tag, exc.stage, safe_msg),
+                    format_failure_summary(sanitize_text(args.tag, secrets), exc.stage, safe_msg),
                     append=True,
                 )
             except PublishError:

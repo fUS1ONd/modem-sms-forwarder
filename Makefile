@@ -32,3 +32,4 @@ verify-release:
 	python3 scripts/test_build_release_archives.py
 	python3 scripts/test_build_release_archives_edge_cases.py
 	python3 scripts/test_publish_release.py
+	python3 scripts/test_publish_release_edge_cases.py

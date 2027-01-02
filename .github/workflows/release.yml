@@ -81,11 +81,35 @@ jobs:
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           trap 'docker logout ghcr.io || true' EXIT
+          log_file="${RUNNER_TEMP}/build-release-archives.log"
+          set +e
           python3 scripts/build-release-archives.py \
             --version "$VERSION" \
             --image "$IMAGE" \
             --digest "$DIGEST" \
-            --output-dir release-kit
+            --output-dir release-kit >"$log_file" 2>&1
+          status=$?
+          set -e
+          cat "$log_file"
+          if [ "$status" -ne 0 ]; then
+            reason="$(tail -n 20 "$log_file" | tr '\r\n' '  ' | sed 's/  */ /g')"
+            if [ -n "${GH_TOKEN:-}" ]; then
+              reason="${reason//$GH_TOKEN/[REDACTED]}"
+            fi
+            if [ -n "${GITHUB_TOKEN:-}" ]; then
+              reason="${reason//$GITHUB_TOKEN/[REDACTED]}"
+            fi
+            reason="$(printf '%s' "$reason" | tr -d '`')"
+            if [ -z "$reason" ]; then
+              reason="Сборка или проверка архивов завершилась с кодом ${status}"
+            fi
+            {
+              printf '### Отказ выпуска `%s`\n\n' "$VERSION"
+              printf -- '- Этап: `сборка и проверка архивов`\n'
+              printf -- '- Причина: %s\n' "$reason"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-kit
