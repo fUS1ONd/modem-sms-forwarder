@@ -165,19 +165,40 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     assert_eq!(msgs.len(), 5);
 
     let p0 = &msgs[0]["payload"];
+    let t0 = p0["text"].as_str().unwrap();
+    assert!(
+        t0.starts_with("Код 999999 🚀 · SIM 0012\n") && t0.ends_with(&format!("\n\n{custom}")),
+        "unexpected text: {t0:?}"
+    );
     assert!(p0.get("parse_mode").is_none());
     assert_eq!(p0["link_preview_options"]["is_disabled"], true);
     assert_eq!(recover_utf16_entities(p0), ["0042", "123456", "0042"]);
     assert_copy_buttons(p0, &["0042", "123456"]);
 
-    for (msg, expected_code) in msgs[1..4].iter().zip(&expected_codes) {
+    for ((msg, expected_item), expected_code) in
+        msgs[1..4].iter().zip(&expected_series).zip(&expected_codes)
+    {
         let p = &msg["payload"];
+        let text = p["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{} · SIM 0012\n", expected_item.sender))
+                && text.ends_with(&format!("\n\n{}", expected_item.content)),
+            "unexpected text: {text:?}"
+        );
         assert!(p.get("parse_mode").is_none());
+        assert_eq!(p["link_preview_options"]["is_disabled"], true);
         assert_eq!(recover_utf16_entities(p), [*expected_code]);
         assert_copy_buttons(p, &[*expected_code]);
     }
 
     let p4 = &msgs[4]["payload"];
+    let t4 = p4["text"].as_str().unwrap();
+    assert!(
+        t4.starts_with("Код 999999 🚀 · SIM 0012\n") && t4.ends_with(&format!("\n\n{custom}")),
+        "unexpected text: {t4:?}"
+    );
+    assert!(p4.get("parse_mode").is_none());
+    assert_eq!(p4["link_preview_options"]["is_disabled"], true);
     assert_eq!(recover_utf16_entities(p4), ["0042", "123456", "0042"]);
     assert_copy_buttons(p4, &["0042", "123456"]);
 

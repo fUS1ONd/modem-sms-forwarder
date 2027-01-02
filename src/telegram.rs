@@ -259,7 +259,6 @@ fn is_markup_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     if [
         "can't parse entities",
-        "can't parse",
         "reply_markup",
         "reply markup",
         "inline_keyboard",
@@ -639,5 +638,135 @@ mod tests {
                 DeliveryError::ChannelUnavailable
             ))
         ));
+    }
+
+    #[test]
+    fn fallback_resets_sent_flag_before_second_attempt() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::{TcpListener, TcpStream},
+            thread,
+        };
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["telegram.test.invalid".to_owned()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = rustls::pki_types::CertificateDer::from(leaf_cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], key_der)
+                .unwrap(),
+        );
+
+        let tg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tg_port = tg_listener.local_addr().unwrap().port();
+        let tg_handle = thread::spawn(move || {
+            let (stream, _) = tg_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut reader = BufReader::new(&mut tls);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let resp_body = r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+        });
+
+        // Прокси пропускает 1-е соединение и обрывает 2-е до отправки HTTP-байтов.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_handle = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut client, _) = proxy_listener.accept().unwrap();
+                let mut head = [0u8; 2];
+                client.read_exact(&mut head).unwrap();
+                let mut methods = vec![0u8; head[1] as usize];
+                client.read_exact(&mut methods).unwrap();
+                if attempt == 1 {
+                    drop(client);
+                    break;
+                }
+                client.write_all(&[5, 0]).unwrap();
+                let mut req = [0u8; 4];
+                client.read_exact(&mut req).unwrap();
+                let mut dlen = [0u8; 1];
+                client.read_exact(&mut dlen).unwrap();
+                let mut dname = vec![0u8; dlen[0] as usize];
+                client.read_exact(&mut dname).unwrap();
+                let mut pbuf = [0u8; 2];
+                client.read_exact(&mut pbuf).unwrap();
+                let mut upstream = TcpStream::connect(("127.0.0.1", tg_port)).unwrap();
+                client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let mut c_read = client.try_clone().unwrap();
+                let mut u_write = upstream.try_clone().unwrap();
+                let t = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c_read, &mut u_write);
+                    let _ = u_write.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = t.join();
+            }
+        });
+
+        let cfg = Telegram {
+            chat_id: 42,
+            socks5_proxy: format!("socks5h://127.0.0.1:{proxy_port}"),
+        };
+        let secrets = Secrets::parse("TELEGRAM_BOT_TOKEN=123:marker_tok").unwrap();
+        let mut client = Client::with(
+            &cfg,
+            &secrets,
+            &format!("https://telegram.test.invalid:{tg_port}"),
+            vec![Certificate::from_der(&ca_der).to_owned()],
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let markup = MessageMarkup {
+            entities: vec![crate::sms_codes::CodeEntity {
+                offset: 5,
+                length: 6,
+            }],
+            copy_buttons: vec!["012345".into()],
+        };
+        let err = client
+            .send_with_markup("Код: 012345", Some(&markup))
+            .unwrap_err();
+        proxy_handle.join().unwrap();
+        tg_handle.join().unwrap();
+        assert_eq!(err, DeliveryError::ChannelUnavailable);
     }
 }

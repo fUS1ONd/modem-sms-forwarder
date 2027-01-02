@@ -65,11 +65,12 @@ pub fn extract(body: &str) -> Extraction {
             confirmed_values.insert(&body[start..end]);
             continue;
         }
-        if is_noise_candidate(body, start, end) {
+        let ctx = build_candidate_context(body, start, end);
+        if is_noise_candidate(body, start, end, &ctx) {
             noise[idx] = true;
             continue;
         }
-        if has_digital_code_context(body, start, end) {
+        if has_digital_code_context(body, end, &ctx) {
             accepted[idx] = true;
             confirmed_values.insert(&body[start..end]);
         }
@@ -225,7 +226,8 @@ fn collect_url_and_email_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
             let is_url = lower.starts_with("http://")
                 || lower.starts_with("https://")
                 || lower.starts_with("www.")
-                || (trimmed.contains('/') && looks_like_domain_prefix(trimmed));
+                || (trimmed.contains('/') && looks_like_domain_prefix(trimmed))
+                || (trimmed.contains('?') && looks_like_domain_query(trimmed));
             let is_email = is_email_like(trimmed);
             if is_url || is_email {
                 let s = offset + lead;
@@ -239,6 +241,13 @@ fn collect_url_and_email_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
 
 fn looks_like_domain_prefix(token: &str) -> bool {
     let Some((host, _)) = token.split_once('/') else {
+        return false;
+    };
+    is_domain_like(host)
+}
+
+fn looks_like_domain_query(token: &str) -> bool {
+    let Some((host, _)) = token.split_once('?') else {
         return false;
     };
     is_domain_like(host)
@@ -272,13 +281,16 @@ fn collect_android_hash_span(body: &str, spans: &mut Vec<(usize, usize)>) {
     if !body.contains("<#>") {
         return;
     }
-    let Some(end_char_idx) = body.rfind(|c: char| !c.is_whitespace()) else {
+    let Some((end_idx, end_ch)) = body.char_indices().rev().find(|&(_, c)| !c.is_whitespace())
+    else {
         return;
     };
-    let end = end_char_idx + body[end_char_idx..].chars().next().unwrap().len_utf8();
+    let end = end_idx + end_ch.len_utf8();
     let start = body[..end]
-        .rfind(|c: char| c.is_whitespace())
-        .map_or(0, |i| i + body[i..].chars().next().unwrap().len_utf8());
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace())
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let raw = &body[start..end];
     let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     if trimmed.len() == 11
@@ -290,10 +302,17 @@ fn collect_android_hash_span(body: &str, spans: &mut Vec<(usize, usize)>) {
     }
 }
 
+struct CardToken<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    has_trailing_break: bool,
+}
+
 fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
     // Например: `4000 00** **** 0002` — ищем маску с `*`/`•`/`·`, окружённую группами цифр
     // без разделителей предложений между ними.
-    let mut tokens: Vec<(usize, usize, &str, bool)> = Vec::new();
+    let mut tokens = Vec::new();
     let mut offset = 0usize;
     for chunk in body.split_inclusive(|c: char| c.is_whitespace()) {
         let trimmed = chunk.trim_end_matches(|c: char| c.is_whitespace());
@@ -305,12 +324,12 @@ fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
                 .unwrap_or(core.len());
             let clean = &core[core_lead..];
             if !clean.is_empty() {
-                tokens.push((
-                    offset + core_lead,
-                    offset + core_lead + clean.len(),
-                    clean,
+                tokens.push(CardToken {
+                    start: offset + core_lead,
+                    end: offset + core_lead + clean.len(),
+                    text: clean,
                     has_trailing_break,
-                ));
+                });
             }
         }
         offset += chunk.len();
@@ -327,13 +346,16 @@ fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
     };
 
     for i in 0..tokens.len() {
-        if is_mask_group(tokens[i].2) {
-            spans.push((tokens[i].0, tokens[i].1));
+        if is_mask_group(tokens[i].text) {
+            spans.push((tokens[i].start, tokens[i].end));
             let mut left = i;
             while left > 0 {
-                let prev = tokens[left - 1];
-                if !prev.3 && prev.2.len() == 4 && prev.2.bytes().all(|b| b.is_ascii_digit()) {
-                    spans.push((prev.0, prev.1));
+                let prev = &tokens[left - 1];
+                if !prev.has_trailing_break
+                    && prev.text.len() == 4
+                    && prev.text.bytes().all(|b| b.is_ascii_digit())
+                {
+                    spans.push((prev.start, prev.end));
                     left -= 1;
                 } else {
                     break;
@@ -341,12 +363,12 @@ fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
             }
             let mut right = i + 1;
             while right < tokens.len() {
-                if tokens[right - 1].3 {
+                if tokens[right - 1].has_trailing_break {
                     break;
                 }
-                let next = tokens[right];
-                if next.2.len() == 4 && next.2.bytes().all(|b| b.is_ascii_digit()) {
-                    spans.push((next.0, next.1));
+                let next = &tokens[right];
+                if next.text.len() == 4 && next.text.bytes().all(|b| b.is_ascii_digit()) {
+                    spans.push((next.start, next.end));
                     right += 1;
                 } else {
                     break;
@@ -356,37 +378,66 @@ fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
     }
 }
 
+fn is_horizontal_space(ch: char) -> bool {
+    ch.is_whitespace() && !matches!(ch, '\n' | '\r')
+}
+
 fn collect_phone_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
-    let bytes = body.as_bytes();
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let starts_plus = bytes[i] == b'+';
-        let starts_ru = (bytes[i] == b'8' || bytes[i] == b'7')
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+    while i < chars.len() {
+        let (start_byte, ch) = chars[i];
+        let starts_plus = ch == '+';
+        let prev_is_alnum = i > 0 && chars[i - 1].1.is_alphanumeric();
+        let starts_ru = (ch == '8' || ch == '7') && !prev_is_alnum;
         if starts_plus || starts_ru {
             let mut j = if starts_plus { i + 1 } else { i };
             let mut digits = 0usize;
-            let mut last_digit_end = i;
+            let mut first_group_len = 0usize;
+            let mut finished_first_group = false;
+            let mut last_digit_end = start_byte;
             let mut saw_separator = false;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'0'..=b'9' => {
-                        digits += 1;
-                        j += 1;
-                        last_digit_end = j;
+            let mut next_after = i + 1;
+            while j < chars.len() {
+                let (b, c) = chars[j];
+                if c.is_ascii_digit() {
+                    digits += 1;
+                    if !finished_first_group {
+                        first_group_len += 1;
                     }
-                    b'-' | b' ' | b'(' | b')' => {
-                        saw_separator = true;
-                        j += 1;
+                    last_digit_end = b + c.len_utf8();
+                    j += 1;
+                    next_after = j;
+                } else if matches!(c, '-' | '(' | ')') || is_horizontal_space(c) {
+                    // Не объединяем числа через тире с пробелами вокруг (`748291 - 2026`).
+                    if c == '-'
+                        && j > 0
+                        && is_horizontal_space(chars[j - 1].1)
+                        && chars
+                            .get(j + 1)
+                            .is_some_and(|&(_, next_c)| is_horizontal_space(next_c))
+                    {
+                        break;
                     }
-                    _ => break,
+                    if digits > 0 {
+                        finished_first_group = true;
+                    }
+                    saw_separator = true;
+                    j += 1;
+                } else {
+                    break;
                 }
             }
+            // Российский телефон с кодом страны/выхода начинается с одной цифры (`7` или `8`)
+            // перед разделителем, что не позволяет поглотить код вроде `748291 (1234)`.
             let is_phone = (starts_plus && digits >= 7)
-                || (starts_ru && saw_separator && (10..=11).contains(&digits));
+                || (starts_ru
+                    && saw_separator
+                    && first_group_len == 1
+                    && (10..=11).contains(&digits));
             if is_phone {
-                spans.push((i, last_digit_end));
-                i = last_digit_end;
+                spans.push((start_byte, last_digit_end));
+                i = next_after;
                 continue;
             }
         }
@@ -470,7 +521,7 @@ fn scan_digital_candidates(body: &str, excluded: &[(usize, usize)]) -> Vec<(usiz
 }
 
 fn is_hyphen(ch: char) -> bool {
-    matches!(ch, '-' | '\u{2010}' | '\u{2011}' | '\u{2212}')
+    matches!(ch, '-' | '\u{2010}' | '\u{2011}' | '\u{2013}' | '\u{2212}')
 }
 
 fn is_currency_symbol(ch: char) -> bool {
@@ -538,12 +589,38 @@ fn normalize_word(raw: &str) -> String {
         .collect()
 }
 
+struct CandidateContext {
+    before_words: Vec<String>,
+    after_words: Vec<String>,
+}
+
+fn build_candidate_context(body: &str, start: usize, end: usize) -> CandidateContext {
+    let before_clause = extract_clause_before(body, start);
+    let after_clause = extract_clause_after(body, end);
+    CandidateContext {
+        before_words: tokenize_words(before_clause),
+        after_words: tokenize_words(after_clause),
+    }
+}
+
 fn extract_clause_before(body: &str, start: usize) -> &str {
     let before = &body[..start];
     let bytes = before.as_bytes();
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
+        if bytes[i] == b';' {
+            return &before[i + 1..];
+        }
+        if bytes[i] == b'\n' {
+            // Сохраняем предыдущую строку только если она явно предваряет код (оканчивается
+            // на `:`, `—`, `–`, `-`), чтобы не путать код со следующей строкой суммы/остатка.
+            let prev_trimmed = before[..i].trim_end();
+            if prev_trimmed.ends_with([':', '—', '–', '-']) {
+                continue;
+            }
+            return &before[i + 1..];
+        }
         if matches!(bytes[i], b'.' | b'!' | b'?')
             && let Some(next) = before[i + 1..].chars().next()
             && next.is_whitespace()
@@ -557,6 +634,9 @@ fn extract_clause_before(body: &str, start: usize) -> &str {
 fn extract_clause_after(body: &str, end: usize) -> &str {
     let after = &body[end..];
     for (idx, ch) in after.char_indices() {
+        if matches!(ch, ';' | '\n') {
+            return &after[..idx];
+        }
         if matches!(ch, '.' | '!' | '?') {
             let rest = &after[idx + ch.len_utf8()..];
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
@@ -612,6 +692,7 @@ fn is_currency_or_unit_after(word: &str) -> bool {
             | "рублей"
             | "рубля"
             | "рубл"
+            | "р"
             | "коп"
             | "долл"
             | "евро"
@@ -674,6 +755,7 @@ fn is_noise_label_word(word: &str) -> bool {
             | "счет"
             | "счета"
             | "счету"
+            | "счете"
             | "счетом"
             | "invoice"
             | "квитанция"
@@ -742,8 +824,11 @@ fn is_noise_label_word(word: &str) -> bool {
             | "card"
             | "баланс"
             | "баланса"
+            | "балансу"
             | "balance"
             | "остаток"
+            | "остатка"
+            | "остатку"
             | "remaining"
             | "available"
             | "доступно"
@@ -982,19 +1067,76 @@ fn is_noise_filler(word: &str) -> bool {
             | "на"
             | "от"
             | "в"
+            | "с"
+            | "для"
+            | "перевода"
+            | "перевод"
+            | "операции"
+            | "операция"
+            | "платежа"
+            | "платеж"
             | "id"
             | "sku"
     )
 }
 
-fn is_noise_candidate(body: &str, start: usize, end: usize) -> bool {
+fn is_promo_or_non_auth_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "промо"
+            | "promo"
+            | "discount"
+            | "скидки"
+            | "скидку"
+            | "скидкой"
+            | "coupon"
+            | "купон"
+            | "купона"
+            | "bonus"
+            | "бонус"
+            | "бонусный"
+            | "referral"
+            | "tracking"
+            | "track"
+            | "zip"
+            | "postal"
+            | "area"
+            | "error"
+            | "status"
+            | "department"
+    )
+}
+
+fn has_modified_non_auth_code_phrase(words: &[String]) -> bool {
+    for (i, w) in words.iter().enumerate() {
+        if matches!(w.as_str(), "код" | "code" | "кодом" | "кода" | "коду") {
+            if i > 0 && is_promo_or_non_auth_modifier(&words[i - 1]) {
+                return true;
+            }
+            if let Some(next) = words.get(i + 1) {
+                if is_promo_or_non_auth_modifier(next) {
+                    return true;
+                }
+                if matches!(next.as_str(), "на" | "для" | "for" | "of")
+                    && words
+                        .get(i + 2)
+                        .is_some_and(|w2| is_promo_or_non_auth_modifier(w2))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_noise_candidate(body: &str, start: usize, end: usize, ctx: &CandidateContext) -> bool {
     // 1. Непосредственная валюта/единица измерения/год/бонусы сразу после числа.
     let after_trimmed = body[end..].trim_start_matches(|c: char| c.is_whitespace());
     if after_trimmed.starts_with(is_currency_symbol) || after_trimmed.starts_with('%') {
         return true;
     }
-    let after_words = tokenize_words(extract_clause_after(body, end));
-    if let Some(first) = after_words.first()
+    if let Some(first) = ctx.after_words.first()
         && is_currency_or_unit_after(first)
     {
         return true;
@@ -1003,60 +1145,25 @@ fn is_noise_candidate(body: &str, start: usize, end: usize) -> bool {
         return true;
     }
 
-    // 2. Специальные шумовые конструкции перед числом: `промокод`, `код скидки`, `promo code`.
-    let before_clause = extract_clause_before(body, start);
-    let before_words = tokenize_words(before_clause);
-    if let Some(prev) = before_words.last() {
-        if is_currency_prefix(prev) {
-            return true;
-        }
-        if matches!(prev.as_str(), "код" | "code" | "кодом" | "кода")
-            && let Some(prev2) = before_words
-                .len()
-                .checked_sub(2)
-                .and_then(|i| before_words.get(i))
-            && matches!(
-                prev2.as_str(),
-                "промо"
-                    | "promo"
-                    | "discount"
-                    | "скидки"
-                    | "coupon"
-                    | "bonus"
-                    | "referral"
-                    | "tracking"
-                    | "track"
-                    | "zip"
-                    | "postal"
-                    | "area"
-                    | "error"
-                    | "status"
-            )
-        {
-            return true;
-        }
-        if matches!(prev.as_str(), "скидки" | "discount")
-            && before_words
-                .len()
-                .checked_sub(2)
-                .and_then(|i| before_words.get(i))
-                .is_some_and(|w| matches!(w.as_str(), "код" | "кодом" | "кода" | "code"))
-        {
-            return true;
-        }
+    // 2. Специальные шумовые конструкции до и после числа: `промокод`, `код скидки`,
+    // `код на скидку`, `promo code`, `discount code`.
+    if let Some(prev) = ctx.before_words.last()
+        && is_currency_prefix(prev)
+    {
+        return true;
+    }
+    let before_tail_start = ctx.before_words.len().saturating_sub(4);
+    let after_head_end = ctx.after_words.len().min(6);
+    if has_modified_non_auth_code_phrase(&ctx.before_words[before_tail_start..])
+        || has_modified_non_auth_code_phrase(&ctx.after_words[..after_head_end])
+    {
+        return true;
     }
 
-    // 3. Ближайшее значимое слово перед кандидатом (пропуская связки вроде `номер`, `подтверждён`, `is`).
-    for (offset, word) in before_words.iter().rev().take(4).enumerate() {
+    // 3. Ближайшее значимое слово перед кандидатом (пропуская связки и промежуточные слова
+    // вроде `номер`, `подтверждён`, `перевода`, `операции`, `is`).
+    for word in ctx.before_words.iter().rev().take(6) {
         if is_strong_code_word(word) {
-            if offset == 0
-                && matches!(word.as_str(), "код" | "code" | "кодом")
-                && after_words
-                    .first()
-                    .is_some_and(|w| matches!(w.as_str(), "скидки" | "discount"))
-            {
-                return true;
-            }
             return false;
         }
         if is_entry_verb(word) {
@@ -1078,19 +1185,26 @@ fn first_non_space_is_currency_prefix(body: &str, start: usize) -> bool {
     before.chars().next_back().is_some_and(is_currency_symbol)
 }
 
-fn has_digital_code_context(body: &str, start: usize, end: usize) -> bool {
-    let before_clause = extract_clause_before(body, start);
-    let after_clause = extract_clause_after(body, end);
-    let before_words = tokenize_words(before_clause);
-    let after_words = tokenize_words(after_clause);
+fn is_digit_run_word(word: &str) -> bool {
+    word.len() >= 4 && word.bytes().all(|b| b.is_ascii_digit())
+}
 
-    let before_near: Vec<&str> = before_words
+fn has_digital_code_context(body: &str, end: usize, ctx: &CandidateContext) -> bool {
+    let before_near: Vec<&str> = ctx
+        .before_words
         .iter()
         .rev()
         .take(8)
+        .take_while(|w| !is_digit_run_word(w))
         .map(String::as_str)
         .collect();
-    let after_near: Vec<&str> = after_words.iter().take(6).map(String::as_str).collect();
+    let after_near: Vec<&str> = ctx
+        .after_words
+        .iter()
+        .take(6)
+        .take_while(|w| !is_digit_run_word(w))
+        .map(String::as_str)
+        .collect();
 
     let has_strong_before = before_near.iter().any(|w| is_strong_code_word(w));
     let has_strong_after = after_near.iter().any(|w| is_strong_code_word(w));
@@ -1133,7 +1247,7 @@ fn has_digital_code_context(body: &str, start: usize, end: usize) -> bool {
     }
 
     // Пример: `005921. Это ваш одноразовый код для PostMock.`
-    if before_words.is_empty() && has_demonstrative_code_sentence_after(body, end) {
+    if ctx.before_words.is_empty() && has_demonstrative_code_sentence_after(body, end) {
         return true;
     }
 
