@@ -4,7 +4,7 @@
 #[path = "support/sms_codes_corpus.rs"]
 mod corpus;
 
-use corpus::{CorpusCase, CorpusFile, CorpusMatch};
+use corpus::{CorpusCase, CorpusFile};
 use modem_sms_forwarder::sms_codes::{self, CodeMatch, Extraction};
 
 fn load_main_corpus() -> CorpusFile {
@@ -12,31 +12,6 @@ fn load_main_corpus() -> CorpusFile {
     let file: CorpusFile = serde_json::from_str(raw).expect("valid main corpus JSON");
     assert_eq!(file.split, "main");
     file
-}
-
-fn is_pure_digital_match(text: &str, m: &CorpusMatch) -> bool {
-    let is_digits = !m.substring.is_empty()
-        && m.substring.bytes().all(|b| b.is_ascii_digit())
-        && m.copy_value == m.substring;
-    if !is_digits {
-        return false;
-    }
-    let before = &text[..m.byte_start];
-    if before.ends_with("G-") {
-        return false;
-    }
-    if before.ends_with('#') {
-        return false;
-    }
-    true
-}
-
-fn is_pure_digital_case(case: &CorpusCase) -> bool {
-    !case.matches.is_empty()
-        && case
-            .matches
-            .iter()
-            .all(|m| is_pure_digital_match(&case.text, m))
 }
 
 fn actual_tuples(body: &str, ext: &Extraction) -> Vec<(usize, usize, String, String)> {
@@ -68,118 +43,64 @@ fn expected_tuples(case: &CorpusCase) -> Vec<(usize, usize, String, String)> {
 }
 
 #[test]
-fn main_corpus_digital_cases_match_exactly() {
+fn main_corpus_all_cases_match_exactly() {
     let corpus = load_main_corpus();
+    let header = "Bank 🚀 · SIM 0012\n01.03.2026 13:00:00 МСК\n\n";
     let mut failures = Vec::new();
-    let mut checked = 0usize;
 
     for case in &corpus.cases {
-        let should_exact_match = match case.category.as_str() {
-            "digital" => true,
-            "banking_with_noise" | "multi_or_repeat" => is_pure_digital_case(case),
-            _ => false,
-        };
-        if !should_exact_match {
-            continue;
-        }
-        checked += 1;
         let ext = sms_codes::extract(&case.text);
         let got = actual_tuples(&case.text, &ext);
         let exp = expected_tuples(case);
         if got != exp || ext.buttons != case.expected_buttons {
             failures.push(format!(
-                "{} [{}]: got={got:?} btns={:?} expected={exp:?} exp_btns={:?}",
-                case.id, case.category, ext.buttons, case.expected_buttons
+                "{} [{}] {}: got={got:?} btns={:?} expected={exp:?} exp_btns={:?}",
+                case.id, case.category, case.family, ext.buttons, case.expected_buttons
             ));
-        }
-    }
-
-    assert!(
-        checked >= 90,
-        "expected >= 90 pure digital cases, got {checked}"
-    );
-    assert!(
-        failures.is_empty(),
-        "digital corpus failures ({}):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-#[test]
-fn main_corpus_negative_and_unsupported_formats_have_no_false_or_partial_matches() {
-    let corpus = load_main_corpus();
-    let mut failures = Vec::new();
-
-    for case in &corpus.cases {
-        let must_be_empty = match case.category.as_str() {
-            "negative" | "google_and_delimited" | "alphanumeric" => true,
-            "banking_with_noise" => !is_pure_digital_case(case),
-            _ => false,
-        };
-        if !must_be_empty {
             continue;
         }
-        let ext = sms_codes::extract(&case.text);
-        if !ext.matches.is_empty() || !ext.buttons.is_empty() {
-            failures.push(format!(
-                "{} [{}]: unexpected matches={:?}",
-                case.id,
-                case.category,
-                actual_tuples(&case.text, &ext)
-            ));
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "negative/unsupported corpus failures ({}):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-#[test]
-fn main_corpus_mixed_cases_never_extract_partial_or_noise_matches() {
-    let corpus = load_main_corpus();
-    let mut failures = Vec::new();
-
-    for case in &corpus.cases {
-        let is_mixed = matches!(
-            case.category.as_str(),
-            "multi_or_repeat" | "webotp_android_intl"
-        ) && !is_pure_digital_case(case);
-        if !is_mixed {
-            continue;
-        }
-        let allowed: Vec<(usize, usize, String, String)> = case
-            .matches
-            .iter()
-            .filter(|m| is_pure_digital_match(&case.text, m))
-            .map(|m| {
-                (
-                    m.byte_start,
-                    m.byte_end,
-                    m.substring.clone(),
-                    m.copy_value.clone(),
-                )
-            })
-            .collect();
-        let ext = sms_codes::extract(&case.text);
-        let got = actual_tuples(&case.text, &ext);
-        for item in &got {
-            if !allowed.contains(item) {
+        let full = format!("{header}{}", case.text);
+        let markup = sms_codes::build_markup(&full, header.len(), &case.text, &ext);
+        if case.matches.is_empty() {
+            if markup.is_some() {
                 failures.push(format!(
-                    "{} [{}]: disallowed match={item:?}, allowed={allowed:?}",
+                    "{} [{}]: expected no markup for empty matches",
                     case.id, case.category
+                ));
+            }
+        } else {
+            let Some(markup) = markup else {
+                failures.push(format!(
+                    "{} [{}]: build_markup returned None",
+                    case.id, case.category
+                ));
+                continue;
+            };
+            let units: Vec<u16> = full.encode_utf16().collect();
+            let recovered: Vec<String> = markup
+                .entities
+                .iter()
+                .map(|e| String::from_utf16(&units[e.offset..e.offset + e.length]).unwrap())
+                .collect();
+            let expected_subs: Vec<String> =
+                case.matches.iter().map(|m| m.substring.clone()).collect();
+            if recovered != expected_subs || markup.copy_buttons != case.expected_buttons {
+                failures.push(format!(
+                    "{} [{}]: UTF-16 round-trip mismatch got={recovered:?} btns={:?}",
+                    case.id, case.category, markup.copy_buttons
                 ));
             }
         }
     }
 
+    assert_eq!(
+        corpus.cases.len(),
+        292,
+        "expected full 292-case main corpus"
+    );
     assert!(
         failures.is_empty(),
-        "mixed corpus failures ({}):\n{}",
+        "main corpus failures ({}):\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -292,10 +213,66 @@ fn handles_tricky_digital_boundaries_and_noise_collisions() {
             &["012345"],
             &["012345"],
         ),
-        ("G-012345 is your Google verification code", &[], &[]),
-        ("Your code is 012-345", &[], &[]),
+        (
+            "G-012345 is your Google verification code",
+            &["012345"],
+            &["012345"],
+        ),
+        ("Your code is 012-345", &["012-345"], &["012345"]),
         ("Ваш код: 1234-5678", &[], &[]),
-        ("Код входа: A7b9X2", &[], &[]),
+        ("Ваш код: 12-3456", &[], &[]),
+        ("Ваш код: 123 456", &[], &[]),
+        ("Ваш код: 123_456", &[], &[]),
+        ("Ваш код: 123\u{2013}456", &[], &[]),
+        ("Код входа: A7b9X2", &["A7b9X2"], &["A7b9X2"]),
+        ("G-12345", &[], &[]),
+        ("G-1234567", &[], &[]),
+        ("AG-123456", &[], &[]),
+        ("G-123456A", &[], &[]),
+        ("g-123456", &[], &[]),
+        ("Заказ G-123456", &[], &[]),
+        ("G-123456 — номер заказа", &[], &[]),
+        ("G-123456 is your order number", &[], &[]),
+        (
+            "G-012345 и повтор 012345",
+            &["012345", "012345"],
+            &["012345"],
+        ),
+        (
+            "Код: 012-345. Без дефиса: 012345",
+            &["012-345", "012345"],
+            &["012345"],
+        ),
+        (
+            "OTP 1: Ab12Cd. OTP 2: ab12cd. Повтор: Ab12Cd",
+            &["Ab12Cd", "ab12cd", "Ab12Cd"],
+            &["Ab12Cd", "ab12cd"],
+        ),
+        (
+            "Ваш код: 123456\n@example.com #123456",
+            &["123456", "123456"],
+            &["123456"],
+        ),
+        ("@example.com #012-345", &["012-345"], &["012345"]),
+        ("@example.com #A7b9X2", &["A7b9X2"], &["A7b9X2"]),
+        ("help@example.com #123456", &[], &[]),
+        ("Заказ #123456 подтверждён", &[], &[]),
+        ("@notadomain #123456", &[], &[]),
+        (
+            "<#> Ваш код подтверждения: 419283\n@example.com #419283\nFA+9qCX9VSu",
+            &["419283", "419283"],
+            &["419283"],
+        ),
+        (
+            "<#> Ваш код подтверждения: A7b9X2\n1a2B3c4D5eF",
+            &["A7b9X2"],
+            &["A7b9X2"],
+        ),
+        ("Код ошибки ERR404", &[], &[]),
+        ("Ваш промокод: SALE2026", &[], &[]),
+        ("Модель товара A7b9X2 в наличии", &[], &[]),
+        ("Код подтверждения: A7b9X2a1B2c", &[], &[]),
+        ("Код: 0042. Почта: a1b2.org", &["0042"], &["0042"]),
         ("Код: 123456789", &[], &[]),
         ("Код: 123", &[], &[]),
         ("   \r\n\t0007\r\n  ", &["0007"], &["0007"]),
@@ -351,6 +328,42 @@ impl SplitMix64 {
             .map(|_| char::from(b'0' + (self.next_u64() % 10) as u8))
             .collect()
     }
+    fn alnum(&mut self, len: usize) -> String {
+        const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+        const LOWER: &[u8] = b"abcdefghijkmnpqrstuvwxyz";
+        const DIGITS: &[u8] = b"0123456789";
+        const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz0123456789";
+        let mut out = Vec::with_capacity(len);
+        out.push(UPPER[self.range(UPPER.len())]);
+        out.push(LOWER[self.range(LOWER.len())]);
+        out.push(DIGITS[self.range(DIGITS.len())]);
+        while out.len() < len {
+            out.push(ALL[self.range(ALL.len())]);
+        }
+        for i in (1..out.len()).rev() {
+            let j = self.range(i + 1);
+            out.swap(i, j);
+        }
+        String::from_utf8(out).unwrap()
+    }
+}
+
+fn is_valid_match_format(body: &str, m: &CodeMatch) -> bool {
+    let sub = &body[m.byte_start..m.byte_end];
+    if corpus::is_delimited_3_3(sub) {
+        return m.copy_value == format!("{}{}", &sub[..3], &sub[4..7]);
+    }
+    if (4..=8).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_digit()) {
+        return m.copy_value == sub;
+    }
+    if (4..=10).contains(&sub.len())
+        && sub.bytes().all(|b| b.is_ascii_alphanumeric())
+        && sub.bytes().any(|b| b.is_ascii_alphabetic())
+        && sub.bytes().any(|b| b.is_ascii_digit())
+    {
+        return m.copy_value == sub;
+    }
+    false
 }
 
 fn assert_extraction_and_markup_invariants(header: &str, body: &str) {
@@ -373,10 +386,10 @@ fn assert_extraction_and_markup_invariants(header: &str, body: &str) {
         let sub = &body[m.byte_start..m.byte_end];
         assert!(!sub.is_empty() && !m.copy_value.is_empty());
         assert!(
-            (4..=8).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_digit()),
-            "недопустимый цифровой фрагмент {sub:?} в {body:?}"
+            is_valid_match_format(body, m),
+            "недопустимый формат {sub:?} -> {:?} в {body:?}",
+            m.copy_value
         );
-        assert_eq!(m.copy_value, sub);
         if !expected_btns.contains(&m.copy_value) {
             expected_btns.push(m.copy_value.clone());
         }
@@ -411,12 +424,13 @@ fn assert_extraction_and_markup_invariants(header: &str, body: &str) {
 }
 
 #[test]
-fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
-    let mut rng = SplitMix64(0x5eed_0033_2027_0001);
+fn property_based_invariants_across_all_formats_unicode_and_repeats() {
+    let mut rng = SplitMix64(0x5eed_0034_2027_0001);
     let headers = [
         "Bank · SIM 0012\n01.03.2026 13:00:00 МСК\n\n",
         "🚀 Тест 123456 · SIM 0012\nобнаружено 01.03.2026 13:00:00 МСК\n\n",
-        "🔑 Код: 999999 · SIM 0012\n01.03.2026 13:00:00 МСК\n\n",
+        "🔑 Код: G-999999 · SIM 0012\n01.03.2026 13:00:00 МСК\n\n",
+        "👨‍👩‍👧‍👦 OTP: A7b9X2 · SIM 0012\n01.03.2026 13:00:00 МСК\n\n",
     ];
     let prefixes = [
         "",
@@ -437,6 +451,14 @@ fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
         "Security code — ",
         "Enter code ",
     ];
+    let otp_labels = [
+        "OTP: ",
+        "Одноразовый OTP: ",
+        "Код входа: ",
+        "Код подтверждения: ",
+        "Your OTP is ",
+        "2FA OTP token: ",
+    ];
     let wrappers = [
         ("", ""),
         ("(", ")"),
@@ -444,6 +466,19 @@ fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
         ("<b>", "</b>"),
         ("`", "`"),
         ("\"", "\""),
+    ];
+    let domains = [
+        "example.com",
+        "login.example.org",
+        "shop.example",
+        "sub.pay-demo.net",
+    ];
+    let android_hashes = [
+        "FA+9qCX9VSu",
+        "1a2B3c4D5eF",
+        "7Kp/9Lm2QxR",
+        "9ZpQ2x+8LkR",
+        "aB3dE5fG7hJ",
     ];
     let suffixes = [
         "",
@@ -455,76 +490,158 @@ fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
         "\u{00a0}🔥",
     ];
 
-    for _ in 0..400 {
+    for _ in 0..1600 {
         let header = headers[rng.range(headers.len())];
         let p = prefixes[rng.range(prefixes.len())];
         let l1 = labels[rng.range(labels.len())];
+        let ol = otp_labels[rng.range(otp_labels.len())];
         let (wl1, wr1) = wrappers[rng.range(wrappers.len())];
-        let len1 = 4 + rng.range(5);
-        let c1 = rng.digits(len1);
         let s = suffixes[rng.range(suffixes.len())];
+        let domain = domains[rng.range(domains.len())];
+        let hash = android_hashes[rng.range(android_hashes.len())];
 
-        let mode = rng.range(4);
-        let (body, expected_codes): (String, Vec<String>) = match mode {
-            // 1. Одиночное число с произвольными пробельными отступами.
-            0 => (
-                format!(
-                    "{}{c1}{}",
-                    ["", " ", "\n", "\r\n\t"][rng.range(4)],
-                    ["", " ", "\n", "\t"][rng.range(4)]
-                ),
-                vec![c1.clone()],
-            ),
-            // 2. Один код в окружении кириллицы, эмодзи, HTML/Markdown и шума.
-            1 => (format!("{p}{l1}{wl1}{c1}{wr1}{s}"), vec![c1.clone()]),
-            // 3. Два разных кода в одном сообщении.
-            2 => {
-                let len2 = 4 + rng.range(5);
-                let mut c2 = rng.digits(len2);
-                if c2 == c1 {
-                    c2 = format!(
-                        "{}{}",
-                        if c1.starts_with('0') { '9' } else { '0' },
-                        &c1[1..]
-                    );
-                }
-                let l2 = labels[rng.range(labels.len())];
+        let mode = rng.range(10);
+        let (body, expected_subs, expected_btns): (String, Vec<String>, Vec<String>) = match mode {
+            // 0. Одиночное цифровое число 4–8 цифр с произвольными пробельными отступами.
+            0 => {
+                let len = 4 + rng.range(5);
+                let c1 = rng.digits(len);
                 (
-                    format!("{p}{l1}{wl1}{c1}{wr1}. {l2}{c2}{s}"),
-                    vec![c1.clone(), c2],
+                    format!(
+                        "{}{c1}{}",
+                        ["", " ", "\n", "\r\n\t"][rng.range(4)],
+                        ["", " ", "\n", "\t"][rng.range(4)]
+                    ),
+                    vec![c1.clone()],
+                    vec![c1],
                 )
             }
-            // 4. Повтор одного кода + второй код: выделены все вхождения, кнопки дедуплицированы.
-            _ => {
-                let len2 = 4 + rng.range(5);
-                let mut c2 = rng.digits(len2);
-                if c2 == c1 {
-                    c2 = format!(
-                        "{}{}",
-                        if c1.starts_with('1') { '2' } else { '1' },
-                        &c1[1..]
-                    );
-                }
-                let l2 = labels[rng.range(labels.len())];
+            // 1. Один цифровой код в окружении кириллицы, эмодзи, HTML/Markdown и шума.
+            1 => {
+                let len = 4 + rng.range(5);
+                let c1 = rng.digits(len);
                 (
-                    format!("{p}{l1}{c1}. {l2}{c2}. Повтор кода: {c1}{s}"),
-                    vec![c1.clone(), c2, c1.clone()],
+                    format!("{p}{l1}{wl1}{c1}{wr1}{s}"),
+                    vec![c1.clone()],
+                    vec![c1],
                 )
+            }
+            // 2. Google G- с шестью цифрами.
+            2 => {
+                let c1 = rng.digits(6);
+                let text = if rng.range(2) == 0 {
+                    format!("{p}G-{c1} is your Google verification code.{s}")
+                } else {
+                    format!("{p}Код проверки Google: {wl1}G-{c1}{wr1}{s}")
+                };
+                (text, vec![c1.clone()], vec![c1])
+            }
+            // 3. Дефисный формат 3-3 с удалением дефиса только в кнопке.
+            3 => {
+                let left = rng.digits(3);
+                let right = rng.digits(3);
+                let vis = format!("{left}-{right}");
+                let copy = format!("{left}{right}");
+                (format!("{p}{l1}{wl1}{vis}{wr1}{s}"), vec![vis], vec![copy])
+            }
+            // 4. Буквенно-цифровой код 4–10 символов с сохранением регистра.
+            4 => {
+                let len = 4 + rng.range(7);
+                let c1 = rng.alnum(len);
+                (
+                    format!("{p}{ol}{wl1}{c1}{wr1}{s}"),
+                    vec![c1.clone()],
+                    vec![c1],
+                )
+            }
+            // 5. WebOTP с доменом (включая повтор кода из тела и 3-3).
+            5 => match rng.range(3) {
+                0 => {
+                    let len = 4 + rng.range(5);
+                    let c1 = rng.digits(len);
+                    (
+                        format!("{p}{l1}{c1}.\n\n@{domain} #{c1}"),
+                        vec![c1.clone(), c1.clone()],
+                        vec![c1],
+                    )
+                }
+                1 => {
+                    let left = rng.digits(3);
+                    let right = rng.digits(3);
+                    let vis = format!("{left}-{right}");
+                    let copy = format!("{left}{right}");
+                    (
+                        format!("Вход в кабинет.\n@{domain} #{vis}"),
+                        vec![vis],
+                        vec![copy],
+                    )
+                }
+                _ => {
+                    let c1 = rng.alnum(6);
+                    (
+                        format!("Sign in.\n@{domain} #{c1}"),
+                        vec![c1.clone()],
+                        vec![c1],
+                    )
+                }
+            },
+            // 6. Android SMS Retriever с `<#>` и 11-символьным хешем.
+            6 => {
+                let len = 4 + rng.range(5);
+                let c1 = rng.digits(len);
+                (format!("<#> {l1}{c1}\n{hash}"), vec![c1.clone()], vec![c1])
+            }
+            // 7. Смесь 3-3 и слитного 6-значного кода: 2 выделения, 1 кнопка.
+            7 => {
+                let left = rng.digits(3);
+                let right = rng.digits(3);
+                let vis = format!("{left}-{right}");
+                let plain = format!("{left}{right}");
+                (
+                    format!("{p}Код входа {vis} (без дефиса: {plain}).{s}"),
+                    vec![vis, plain.clone()],
+                    vec![plain],
+                )
+            }
+            // 8. Два разных по регистру буквенно-цифровых кода + повтор.
+            8 => {
+                let base = rng.alnum(6);
+                let upper = base.to_ascii_uppercase();
+                let lower = base.to_ascii_lowercase();
+                (
+                    format!("{p}Основной OTP: {upper}. Резервный OTP: {lower}. Повтор: {upper}"),
+                    vec![upper.clone(), lower.clone(), upper.clone()],
+                    vec![upper, lower],
+                )
+            }
+            // 9. Отрицательные сценарии без кодов.
+            _ => {
+                let amount = 1000 + rng.range(9000);
+                let card = rng.digits(4);
+                let order = 100_000 + rng.range(899_999);
+                let neg = match rng.range(4) {
+                    0 => format!("Баланс карты *{card}: {amount},50 ₽. Заказ №{order}."),
+                    1 => format!("Скидка 25% по промокоду SALE{order} до 12.05.2026."),
+                    2 => format!("G-12345 — неполный, 1234-5678 — не 3-3, {order}890 — длинный."),
+                    _ => format!("<#> Добро пожаловать в приложение!\n{hash}"),
+                };
+                (neg, Vec::new(), Vec::new())
             }
         };
 
         assert_extraction_and_markup_invariants(header, &body);
         let ext = sms_codes::extract(&body);
-        let got: Vec<String> = ext
+        let got_subs: Vec<String> = ext
             .matches
             .iter()
             .map(|m| m.slice(&body).unwrap().to_owned())
             .collect();
-        assert_eq!(got, expected_codes, "body={body:?}");
+        assert_eq!(got_subs, expected_subs, "body={body:?}");
+        assert_eq!(ext.buttons, expected_btns, "body={body:?}");
     }
 
-    // Произвольный мусор с эмодзи, кириллицей, HTML, URL и случайными цифрами никогда не паникует
-    // и всегда соблюдает все инварианты.
+    // Произвольный мусор с эмодзи, кириллицей, HTML, URL, WebOTP и случайными форматами
+    // никогда не паникует и всегда соблюдает все инварианты.
     let alphabet = [
         "а",
         "б",
@@ -547,11 +664,13 @@ fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
         "`",
         "-",
         "—",
+        "\u{2013}",
         ".",
         ",",
         ":",
         "/",
         "#",
+        "@",
         "№",
         "*",
         "•",
@@ -562,12 +681,17 @@ fn property_based_invariants_across_unicode_emoji_markup_and_repeats() {
         "code",
         "OTP",
         "G-",
+        "<#>",
+        "@example.com ",
+        "FA+9qCX9VSu",
         "https://",
         "123",
         "123456789",
         "012-345",
+        "A7b9X2",
+        "1234-5678",
     ];
-    for _ in 0..300 {
+    for _ in 0..600 {
         let len = 1 + rng.range(18);
         let mut body = String::new();
         for _ in 0..len {

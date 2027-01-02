@@ -40,12 +40,28 @@ pub struct MessageMarkup {
     pub copy_buttons: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateKind {
+    Digital,
+    Google,
+    Delimited33,
+    Alphanumeric,
+    WebOtp,
+}
+
+struct Candidate {
+    start: usize,
+    end: usize,
+    copy_value: String,
+    kind: CandidateKind,
+}
+
 /// Извлекает поддерживаемые коды подтверждения только из тела SMS.
 ///
 /// Архитектура разделена на три независимых этапа (разметка исключаемых форматов,
 /// поиск кандидатов со строгими границами и независимая проверка контекста), чтобы
-/// добавление новых форматов (G-, 3-3 с дефисом, WebOTP, буквенно-цифровых OTP)
-/// не затрагивало слой Telegram.
+/// все форматы (цифровые 4–8, Google G-, 3-3 с дефисом, буквенно-цифровые 4–10 и WebOTP)
+/// обрабатывались единообразно без изменений в слое Telegram.
 pub fn extract(body: &str) -> Extraction {
     if body.is_empty() {
         return Extraction::default();
@@ -53,54 +69,159 @@ pub fn extract(body: &str) -> Extraction {
 
     let excluded = excluded_spans(body);
     let standalone = standalone_digital_span(body);
-    let candidates = scan_digital_candidates(body, &excluded);
+    let mut candidates = Vec::new();
+    scan_webotp_candidates(body, &excluded, &mut candidates);
+    scan_google_candidates(body, &excluded, &mut candidates);
+    scan_delimited_3_3_candidates(body, &excluded, &mut candidates);
+    scan_digital_candidates(body, &excluded, &mut candidates);
+    scan_alphanumeric_candidates(body, &excluded, &mut candidates);
+    candidates.sort_by_key(|c| (c.start, c.end));
+
+    // Детерминированно устраняем возможные пересечения при приоритете более раннего начала.
+    let mut deduped: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    let mut prev_end = 0usize;
+    for cand in candidates {
+        if cand.start >= prev_end {
+            prev_end = cand.end;
+            deduped.push(cand);
+        }
+    }
+    let candidates = deduped;
 
     let mut accepted = vec![false; candidates.len()];
     let mut noise = vec![false; candidates.len()];
-    let mut confirmed_values = BTreeSet::new();
+    let mut contexts = Vec::with_capacity(candidates.len());
+    let mut confirmed_values: BTreeSet<String> = BTreeSet::new();
 
-    for (idx, &(start, end)) in candidates.iter().enumerate() {
-        if standalone == Some((start, end)) {
+    // Этап 1: базовый разбор контекста и явная разметка standalone, WebOTP и шумовых кандидатов.
+    for (idx, cand) in candidates.iter().enumerate() {
+        // Для Google G- контекст считаем до префикса `G-`, чтобы не терять `Заказ G-...`.
+        let ctx_start = candidate_context_start(cand);
+        let ctx = build_candidate_context(body, ctx_start, cand.end);
+        let is_standalone =
+            cand.kind == CandidateKind::Digital && standalone == Some((cand.start, cand.end));
+        if is_standalone || cand.kind == CandidateKind::WebOtp {
             accepted[idx] = true;
-            confirmed_values.insert(&body[start..end]);
-            continue;
-        }
-        let ctx = build_candidate_context(body, start, end);
-        if is_noise_candidate(body, start, end, &ctx) {
+            confirmed_values.insert(cand.copy_value.clone());
+        } else if is_noise_candidate(body, ctx_start, cand.end, &ctx)
+            || has_noise_label_immediately_after(body, cand.end, &ctx)
+        {
             noise[idx] = true;
-            continue;
         }
-        if has_digital_code_context(body, end, &ctx) {
-            accepted[idx] = true;
-            confirmed_values.insert(&body[start..end]);
+        contexts.push(ctx);
+    }
+
+    // Названия устройств и сервисов с цифрами перед `: <кандидат>` (например, `iPhone15: 012345`,
+    // `Office365: 012345`) являются метками, а не кодами подтверждения.
+    for idx in 0..candidates.len() {
+        if !accepted[idx]
+            && !noise[idx]
+            && is_label_before_colon_candidate(body, &candidates, &noise, idx)
+        {
+            noise[idx] = true;
         }
     }
 
-    // Повторное вхождение уже подтверждённого цифрового кода выделяется только при
-    // чистых границах и отсутствии непосредственного шумового контекста (сумма, карта, заказ и т.п.).
+    // Этап 2: проверка контекста с остановкой только на соседних не-шумовых кандидатах,
+    // чтобы суммы, карты, заказы и названия устройств между ярлыком и кодом не скрывали код.
+    for (idx, cand) in candidates.iter().enumerate() {
+        if accepted[idx] || noise[idx] {
+            continue;
+        }
+        let ctx_start = candidate_context_start(cand);
+        let before_clause = extract_clause_before(body, ctx_start);
+        let clause_start = ctx_start - before_clause.len();
+        let effective_before_start = candidates
+            .iter()
+            .enumerate()
+            .take(idx)
+            .filter(|&(j, other)| !noise[j] && other.end > clause_start && other.end <= ctx_start)
+            .map(|(_, other)| other.end)
+            .max()
+            .unwrap_or(clause_start);
+        let after_clause = extract_clause_after(body, cand.end);
+        let clause_end = cand.end + after_clause.len();
+        let effective_after_end = candidates
+            .iter()
+            .enumerate()
+            .skip(idx + 1)
+            .filter(|&(j, other)| !noise[j] && other.start >= cand.end && other.start < clause_end)
+            .map(|(_, other)| other.start)
+            .min()
+            .unwrap_or(clause_end);
+        let scoped_ctx = CandidateContext {
+            before_words: tokenize_words(&body[effective_before_start..ctx_start]),
+            after_words: tokenize_words(&body[cand.end..effective_after_end]),
+        };
+
+        let ok = match cand.kind {
+            CandidateKind::Google => true,
+            CandidateKind::Digital | CandidateKind::Delimited33 => {
+                has_digital_code_context(body, cand.start, cand.end, &scoped_ctx)
+            }
+            CandidateKind::Alphanumeric => has_alnum_otp_context(&scoped_ctx),
+            CandidateKind::WebOtp => unreachable!(),
+        };
+        if ok {
+            accepted[idx] = true;
+            confirmed_values.insert(cand.copy_value.clone());
+        }
+        contexts[idx] = scoped_ctx;
+    }
+
+    // Взаимное подтверждение пары «6 цифр + 3-3 с дефисом» с одним и тем же значением
+    // при наличии глагола ввода (например, «Введите 908172 или 908-172»).
+    for i in 0..candidates.len() {
+        if accepted[i] || noise[i] {
+            continue;
+        }
+        let ci = &candidates[i];
+        if !matches!(ci.kind, CandidateKind::Digital | CandidateKind::Delimited33)
+            || ci.copy_value.len() != 6
+        {
+            continue;
+        }
+        let has_opposite_twin = candidates.iter().enumerate().any(|(j, cj)| {
+            j != i
+                && !noise[j]
+                && cj.copy_value == ci.copy_value
+                && matches!(
+                    (ci.kind, cj.kind),
+                    (CandidateKind::Digital, CandidateKind::Delimited33)
+                        | (CandidateKind::Delimited33, CandidateKind::Digital)
+                )
+        });
+        if has_opposite_twin && has_entry_verb_in_clause(&contexts[i]) {
+            confirmed_values.insert(ci.copy_value.clone());
+        }
+    }
+
+    // Повторное вхождение уже подтверждённого кода выделяется только при чистых границах
+    // и отсутствии непосредственного шумового контекста (сумма, карта, заказ и т.п.).
+    // Сравнение учитывает регистр, поэтому `Ab12Cd` не подтверждает `ab12cd`.
     if !confirmed_values.is_empty() {
-        for (idx, &(start, end)) in candidates.iter().enumerate() {
-            if !accepted[idx] && !noise[idx] && confirmed_values.contains(&body[start..end]) {
+        for (idx, cand) in candidates.iter().enumerate() {
+            if !accepted[idx] && !noise[idx] && confirmed_values.contains(cand.copy_value.as_str())
+            {
                 accepted[idx] = true;
             }
         }
     }
 
     let mut matches = Vec::new();
-    let mut seen_buttons = BTreeSet::new();
+    let mut seen_buttons: BTreeSet<&str> = BTreeSet::new();
     let mut buttons = Vec::new();
-    for (idx, &(start, end)) in candidates.iter().enumerate() {
+    for (idx, cand) in candidates.iter().enumerate() {
         if !accepted[idx] {
             continue;
         }
-        let value = &body[start..end];
-        if seen_buttons.insert(value) {
-            buttons.push(value.to_owned());
+        if seen_buttons.insert(cand.copy_value.as_str()) {
+            buttons.push(cand.copy_value.clone());
         }
         matches.push(CodeMatch {
-            byte_start: start,
-            byte_end: end,
-            copy_value: value.to_owned(),
+            byte_start: cand.start,
+            byte_end: cand.end,
+            copy_value: cand.copy_value.clone(),
         });
     }
 
@@ -222,16 +343,37 @@ fn collect_url_and_email_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
                         | '`'
                 )
             });
-            let lower = trimmed.to_ascii_lowercase();
+            let mut s = offset + lead;
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            // Обрабатываем приклеенный префикс вроде `URL:https://example.com/...`.
+            let candidate_slice = if !trimmed_lower.starts_with("http://")
+                && !trimmed_lower.starts_with("https://")
+                && let Some(pos) = trimmed_lower.find("://")
+            {
+                let scheme_start = trimmed_lower[..pos]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !c.is_ascii_alphabetic())
+                    .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+                let scheme = &trimmed_lower[scheme_start..pos];
+                if scheme == "http" || scheme == "https" {
+                    s += scheme_start;
+                    &trimmed[scheme_start..]
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            };
+            let lower = candidate_slice.to_ascii_lowercase();
             let is_url = lower.starts_with("http://")
                 || lower.starts_with("https://")
                 || lower.starts_with("www.")
-                || (trimmed.contains('/') && looks_like_domain_prefix(trimmed))
-                || (trimmed.contains('?') && looks_like_domain_query(trimmed));
-            let is_email = is_email_like(trimmed);
+                || (candidate_slice.contains('/') && looks_like_domain_prefix(candidate_slice))
+                || (candidate_slice.contains('?') && looks_like_domain_query(candidate_slice));
+            let is_email = is_email_like(candidate_slice);
             if is_url || is_email {
-                let s = offset + lead;
-                let e = s + trimmed.len();
+                let e = s + candidate_slice.len();
                 spans.push((s, e));
             }
         }
@@ -239,18 +381,29 @@ fn collect_url_and_email_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
     }
 }
 
+fn strip_optional_port(host: &str) -> &str {
+    if let Some((name, port)) = host.rsplit_once(':')
+        && !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name;
+    }
+    host
+}
+
 fn looks_like_domain_prefix(token: &str) -> bool {
     let Some((host, _)) = token.split_once('/') else {
         return false;
     };
-    is_domain_like(host)
+    is_domain_like(strip_optional_port(host))
 }
 
 fn looks_like_domain_query(token: &str) -> bool {
     let Some((host, _)) = token.split_once('?') else {
         return false;
     };
-    is_domain_like(host)
+    is_domain_like(strip_optional_port(host))
 }
 
 fn is_email_like(token: &str) -> bool {
@@ -292,13 +445,19 @@ fn collect_android_hash_span(body: &str, spans: &mut Vec<(usize, usize)>) {
         .find(|&(_, c)| c.is_whitespace())
         .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let raw = &body[start..end];
-    let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let lead = raw
+        .find(|c: char| !matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`'))
+        .unwrap_or(raw.len());
+    let rest = &raw[lead..];
+    let trimmed = rest.trim_end_matches([
+        '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '»', '`',
+    ]);
     if trimmed.len() == 11
         && trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
     {
-        spans.push((start, start + trimmed.len()));
+        spans.push((start + lead, start + lead + trimmed.len()));
     }
 }
 
@@ -493,9 +652,196 @@ fn collect_datetime_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
     }
 }
 
-fn scan_digital_candidates(body: &str, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn is_delimited_3_3_bytes(bytes: &[u8]) -> bool {
+    bytes.len() == 7
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b'-'
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_digit()
+        && bytes[6].is_ascii_digit()
+}
+
+fn is_delimited_3_3(s: &str) -> bool {
+    is_delimited_3_3_bytes(s.as_bytes())
+}
+
+fn is_mixed_alnum_4_10(s: &str) -> bool {
+    (4..=10).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+        && s.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn scan_google_candidates(
+    body: &str,
+    excluded: &[(usize, usize)],
+    candidates: &mut Vec<Candidate>,
+) {
     let bytes = body.as_bytes();
-    let mut candidates = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if bytes[i] == b'G'
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2..i + 8].iter().all(u8::is_ascii_digit)
+        {
+            let digits_start = i + 2;
+            let digits_end = i + 8;
+            if !overlaps(excluded, i, digits_end)
+                && has_clean_prefix_before_google(body, i)
+                && has_clean_after_boundary(body, digits_end)
+            {
+                let value = &body[digits_start..digits_end];
+                candidates.push(Candidate {
+                    start: digits_start,
+                    end: digits_end,
+                    copy_value: value.to_owned(),
+                    kind: CandidateKind::Google,
+                });
+                i = digits_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn has_clean_prefix_before_google(body: &str, g_pos: usize) -> bool {
+    let Some(prev) = body[..g_pos].chars().next_back() else {
+        return true;
+    };
+    !(prev.is_alphanumeric()
+        || matches!(
+            prev,
+            '_' | '/' | '@' | '#' | '№' | '*' | '•' | '·' | '%' | '+'
+        )
+        || is_currency_symbol(prev)
+        || is_hyphen(prev))
+}
+
+fn scan_webotp_candidates(
+    body: &str,
+    excluded: &[(usize, usize)],
+    candidates: &mut Vec<Candidate>,
+) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let at_pos = i;
+        let valid_before = body[..at_pos].chars().next_back().is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`')
+        });
+        if !valid_before {
+            i += 1;
+            continue;
+        }
+        let domain_start = at_pos + 1;
+        let mut d_end = domain_start;
+        while d_end < bytes.len()
+            && (bytes[d_end].is_ascii_alphanumeric() || matches!(bytes[d_end], b'.' | b'-'))
+        {
+            d_end += 1;
+        }
+        let domain = &body[domain_start..d_end];
+        if !is_domain_like(domain) {
+            i = d_end.max(at_pos + 1);
+            continue;
+        }
+
+        // Между `@domain` и `#code` допускаются только горизонтальные пробелы в той же строке.
+        let mut ws_end = d_end;
+        let mut saw_space = false;
+        for (rel, ch) in body[d_end..].char_indices() {
+            if is_horizontal_space(ch) {
+                saw_space = true;
+                ws_end = d_end + rel + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !saw_space || ws_end >= bytes.len() || bytes[ws_end] != b'#' {
+            i = d_end;
+            continue;
+        }
+
+        let code_start = ws_end + 1;
+        let mut code_end = code_start;
+        if code_start + 7 <= bytes.len()
+            && is_delimited_3_3_bytes(&bytes[code_start..code_start + 7])
+        {
+            code_end = code_start + 7;
+        } else {
+            while code_end < bytes.len() && bytes[code_end].is_ascii_alphanumeric() {
+                code_end += 1;
+            }
+        }
+
+        if code_end > code_start {
+            let raw = &body[code_start..code_end];
+            let valid_code = is_delimited_3_3(raw)
+                || ((4..=8).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_digit()))
+                || is_mixed_alnum_4_10(raw);
+            if valid_code
+                && !overlaps(excluded, at_pos, code_end)
+                && has_clean_after_boundary(body, code_end)
+            {
+                let copy_value = if is_delimited_3_3(raw) {
+                    format!("{}{}", &raw[..3], &raw[4..7])
+                } else {
+                    raw.to_owned()
+                };
+                candidates.push(Candidate {
+                    start: code_start,
+                    end: code_end,
+                    copy_value,
+                    kind: CandidateKind::WebOtp,
+                });
+                i = code_end;
+                continue;
+            }
+        }
+
+        i = d_end;
+    }
+}
+
+fn scan_delimited_3_3_candidates(
+    body: &str,
+    excluded: &[(usize, usize)],
+    candidates: &mut Vec<Candidate>,
+) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if is_delimited_3_3_bytes(&bytes[i..i + 7]) {
+            let start = i;
+            let end = i + 7;
+            if !overlaps(excluded, start, end) && has_clean_digital_boundaries(body, start, end) {
+                candidates.push(Candidate {
+                    start,
+                    end,
+                    copy_value: format!("{}{}", &body[start..start + 3], &body[start + 4..end]),
+                    kind: CandidateKind::Delimited33,
+                });
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_digital_candidates(
+    body: &str,
+    excluded: &[(usize, usize)],
+    candidates: &mut Vec<Candidate>,
+) {
+    let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -514,10 +860,57 @@ fn scan_digital_candidates(body: &str, excluded: &[(usize, usize)]) -> Vec<(usiz
             continue;
         }
         if has_clean_digital_boundaries(body, start, end) {
-            candidates.push((start, end));
+            candidates.push(Candidate {
+                start,
+                end,
+                copy_value: body[start..end].to_owned(),
+                kind: CandidateKind::Digital,
+            });
         }
     }
-    candidates
+}
+
+fn scan_alphanumeric_candidates(
+    body: &str,
+    excluded: &[(usize, usize)],
+    candidates: &mut Vec<Candidate>,
+) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let end = i;
+        let token = &body[start..end];
+        if !is_mixed_alnum_4_10(token) {
+            continue;
+        }
+        if overlaps(excluded, start, end) {
+            continue;
+        }
+        // Отсекаем доменные метки вроде `a1b2.org` и суффиксы URL/почты.
+        let followed_by_domain_dot = body[end..]
+            .strip_prefix('.')
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_alphabetic());
+        if followed_by_domain_dot {
+            continue;
+        }
+        if has_clean_digital_boundaries(body, start, end) {
+            candidates.push(Candidate {
+                start,
+                end,
+                copy_value: token.to_owned(),
+                kind: CandidateKind::Alphanumeric,
+            });
+        }
+    }
 }
 
 fn is_hyphen(ch: char) -> bool {
@@ -529,16 +922,24 @@ fn is_currency_symbol(ch: char) -> bool {
 }
 
 fn has_clean_digital_boundaries(body: &str, start: usize, end: usize) -> bool {
-    let before = &body[..start];
-    let after = &body[end..];
+    has_clean_before_boundary(body, start) && has_clean_after_boundary(body, end)
+}
 
-    let mut before_chars = before.chars().rev();
+fn has_clean_before_boundary(body: &str, start: usize) -> bool {
+    let mut before_chars = body[..start].chars().rev();
     if let Some(prev) = before_chars.next() {
         if prev.is_alphanumeric()
             || matches!(prev, '_' | '+' | '*' | '•' | '·' | '#' | '№' | '@' | '%')
             || is_currency_symbol(prev)
             || is_hyphen(prev)
         {
+            return false;
+        }
+        // `code=7582940` допустим, а `1234=5678` — неизвестный разделитель между цифрами.
+        if prev == '=' && before_chars.next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        if prev == '—' && before_chars.next().is_some_and(|c| c.is_ascii_digit()) {
             return false;
         }
         if matches!(prev, '.' | ',' | ':')
@@ -554,13 +955,19 @@ fn has_clean_digital_boundaries(body: &str, start: usize, end: usize) -> bool {
             return false;
         }
     }
+    true
+}
 
-    let mut after_chars = after.chars();
+fn has_clean_after_boundary(body: &str, end: usize) -> bool {
+    let mut after_chars = body[end..].chars();
     if let Some(next) = after_chars.next() {
         if next.is_alphanumeric()
-            || matches!(next, '_' | '*' | '•' | '·' | '@' | '%')
+            || matches!(next, '_' | '+' | '=' | '*' | '•' | '·' | '@' | '%')
             || is_currency_symbol(next)
         {
+            return false;
+        }
+        if next == '—' && after_chars.next().is_some_and(|c| c.is_ascii_digit()) {
             return false;
         }
         if is_hyphen(next) && after_chars.next().is_some_and(|c| c.is_alphanumeric()) {
@@ -578,7 +985,6 @@ fn has_clean_digital_boundaries(body: &str, start: usize, end: usize) -> bool {
             return false;
         }
     }
-
     true
 }
 
@@ -739,7 +1145,7 @@ fn is_currency_or_unit_after(word: &str) -> bool {
 fn is_currency_prefix(word: &str) -> bool {
     matches!(
         word,
-        "₽" | "$" | "€" | "£" | "¥" | "rub" | "rur" | "usd" | "eur" | "gbp" | "kzt" | "uah" | "byn"
+        "rub" | "rur" | "usd" | "eur" | "gbp" | "kzt" | "uah" | "byn"
     )
 }
 
@@ -905,6 +1311,23 @@ fn is_noise_label_word(word: &str) -> bool {
     )
 }
 
+fn is_otp_marker_word(word: &str) -> bool {
+    matches!(
+        word,
+        "otp"
+            | "totp"
+            | "otp-код"
+            | "otp-code"
+            | "2fa"
+            | "mfa"
+            | "3ds"
+            | "2fa-код"
+            | "2fa-code"
+            | "sms-otp"
+            | "смс-otp"
+    )
+}
+
 fn is_strong_code_word(word: &str) -> bool {
     matches!(
         word,
@@ -916,6 +1339,9 @@ fn is_strong_code_word(word: &str) -> bool {
             | "смс-код"
             | "sms-код"
             | "otp-код"
+            | "otp-code"
+            | "2fa-код"
+            | "2fa-code"
             | "код-пароль"
             | "код-подтверждение"
             | "пин-код"
@@ -946,15 +1372,26 @@ fn is_support_context_word(word: &str) -> bool {
             | "подтвердите"
             | "подтвердить"
             | "проверочный"
+            | "проверочного"
+            | "проверочной"
             | "проверочное"
             | "проверочным"
             | "проверочная"
             | "проверки"
             | "одноразовый"
+            | "одноразового"
+            | "одноразовой"
             | "одноразовым"
             | "одноразовое"
             | "временный"
+            | "временного"
+            | "временной"
             | "секретный"
+            | "секретного"
+            | "секретной"
+            | "двухфакторный"
+            | "двухфакторного"
+            | "двухфакторной"
             | "входа"
             | "войти"
             | "вход"
@@ -993,6 +1430,8 @@ fn is_support_context_word(word: &str) -> bool {
             | "sign"
             | "one-time"
             | "single-use"
+            | "temporary"
+            | "two-factor"
             | "recovery"
             | "approve"
             | "approval"
@@ -1095,6 +1534,9 @@ fn is_promo_or_non_auth_modifier(word: &str) -> bool {
             | "bonus"
             | "бонус"
             | "бонусный"
+            | "sale"
+            | "акции"
+            | "акционный"
             | "referral"
             | "tracking"
             | "track"
@@ -1102,9 +1544,38 @@ fn is_promo_or_non_auth_modifier(word: &str) -> bool {
             | "postal"
             | "area"
             | "error"
+            | "ошибка"
+            | "ошибки"
             | "status"
             | "department"
+            | "артикул"
+            | "товара"
+            | "модели"
     )
+}
+
+fn has_noise_label_immediately_after(body: &str, end: usize, ctx: &CandidateContext) -> bool {
+    let trimmed_after = body[end..].trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '»' | '`')
+    });
+    if trimmed_after.starts_with(['·', '•', '|', ',']) {
+        return false;
+    }
+    for word in ctx.after_words.iter().take(5) {
+        if is_strong_code_word(word) || is_support_context_word(word) {
+            return false;
+        }
+        if is_noise_label_word(word) {
+            return true;
+        }
+        if !matches!(
+            word.as_str(),
+            "is" | "was" | "your" | "the" | "a" | "an" | "это" | "ваш" | "номер" | "number"
+        ) {
+            break;
+        }
+    }
+    false
 }
 
 fn has_modified_non_auth_code_phrase(words: &[String]) -> bool {
@@ -1147,7 +1618,8 @@ fn is_noise_candidate(body: &str, start: usize, end: usize, ctx: &CandidateConte
 
     // 2. Специальные шумовые конструкции до и после числа: `промокод`, `код скидки`,
     // `код на скидку`, `promo code`, `discount code`.
-    if let Some(prev) = ctx.before_words.last()
+    if !body[..start].trim_end().ends_with(':')
+        && let Some(prev) = ctx.before_words.last()
         && is_currency_prefix(prev)
     {
         return true;
@@ -1162,12 +1634,26 @@ fn is_noise_candidate(body: &str, start: usize, end: usize, ctx: &CandidateConte
 
     // 3. Ближайшее значимое слово перед кандидатом (пропуская связки и промежуточные слова
     // вроде `номер`, `подтверждён`, `перевода`, `операции`, `is`).
-    for word in ctx.before_words.iter().rev().take(6) {
+    for (offset, word) in ctx.before_words.iter().rev().take(6).enumerate() {
         if is_strong_code_word(word) {
             return false;
         }
         if is_entry_verb(word) {
             return false;
+        }
+        // Фразы вида «Код 1 этапа: 102-304» обозначают порядковый этап проверки, а не шум.
+        if matches!(word.as_str(), "этап" | "этапа" | "step") {
+            let has_code_before_stage = ctx
+                .before_words
+                .iter()
+                .rev()
+                .skip(offset + 1)
+                .take(3)
+                .take_while(|w| !is_code_boundary_word(w))
+                .any(|w| is_strong_code_word(w));
+            if has_code_before_stage {
+                return false;
+            }
         }
         if is_noise_label_word(word) {
             return true;
@@ -1185,26 +1671,123 @@ fn first_non_space_is_currency_prefix(body: &str, start: usize) -> bool {
     before.chars().next_back().is_some_and(is_currency_symbol)
 }
 
-fn is_digit_run_word(word: &str) -> bool {
-    word.len() >= 4 && word.bytes().all(|b| b.is_ascii_digit())
+fn is_code_boundary_word(word: &str) -> bool {
+    (word.len() >= 4 && word.bytes().all(|b| b.is_ascii_digit()))
+        || is_delimited_3_3(word)
+        || is_mixed_alnum_4_10(word)
 }
 
-fn has_digital_code_context(body: &str, end: usize, ctx: &CandidateContext) -> bool {
-    let before_near: Vec<&str> = ctx
-        .before_words
+fn candidate_context_start(cand: &Candidate) -> usize {
+    if cand.kind == CandidateKind::Google {
+        cand.start.saturating_sub(2)
+    } else {
+        cand.start
+    }
+}
+
+fn is_label_before_colon_candidate(
+    body: &str,
+    candidates: &[Candidate],
+    noise: &[bool],
+    idx: usize,
+) -> bool {
+    let cand = &candidates[idx];
+    if cand.kind != CandidateKind::Alphanumeric {
+        return false;
+    }
+    let Some((next_idx, next)) = candidates
         .iter()
-        .rev()
-        .take(8)
-        .take_while(|w| !is_digit_run_word(w))
-        .map(String::as_str)
-        .collect();
-    let after_near: Vec<&str> = ctx
-        .after_words
+        .enumerate()
+        .skip(idx + 1)
+        .find(|&(j, _)| !noise[j])
+    else {
+        return false;
+    };
+    let next_start = candidate_context_start(&candidates[next_idx]);
+    let between = &body[cand.end..next_start.min(next.start)];
+    let Some(after_colon) = between.strip_prefix(':') else {
+        return false;
+    };
+    after_colon
+        .chars()
+        .all(|c| is_horizontal_space(c) || matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`'))
+}
+
+fn near_words<'a>(words: impl Iterator<Item = &'a String>, limit: usize) -> Vec<&'a str> {
+    words.take(limit).map(String::as_str).collect()
+}
+
+fn has_entry_verb_in_clause(ctx: &CandidateContext) -> bool {
+    near_words(ctx.before_words.iter().rev(), 6)
+        .into_iter()
+        .any(is_entry_verb)
+}
+
+fn previous_line_has_auth_header(body: &str, start: usize) -> bool {
+    let before = &body[..start];
+    let Some(nl_pos) = before.rfind('\n') else {
+        return false;
+    };
+    let prev_part = before[..nl_pos].trim_end();
+    let prev_line = prev_part
+        .rfind('\n')
+        .map_or(prev_part, |idx| &prev_part[idx + 1..]);
+    let words = tokenize_words(prev_line);
+    if words.is_empty() || words.len() > 8 {
+        return false;
+    }
+    if words
         .iter()
-        .take(6)
-        .take_while(|w| !is_digit_run_word(w))
-        .map(String::as_str)
-        .collect();
+        .any(|w| is_noise_label_word(w) || is_currency_or_unit_after(w))
+    {
+        return false;
+    }
+    words.iter().any(|w| {
+        is_otp_marker_word(w)
+            || matches!(
+                w.as_str(),
+                "подтверждение"
+                    | "подтверждения"
+                    | "авторизация"
+                    | "авторизации"
+                    | "вход"
+                    | "входа"
+                    | "verification"
+                    | "authentication"
+                    | "sign-in"
+                    | "signin"
+                    | "login"
+            )
+    })
+}
+
+fn is_backtick_wrapped(body: &str, start: usize, end: usize) -> bool {
+    body[..start].ends_with('`') && body[end..].starts_with('`')
+}
+
+fn has_alnum_otp_context(ctx: &CandidateContext) -> bool {
+    let before_near = near_words(ctx.before_words.iter().rev(), 10);
+    let after_near = near_words(ctx.after_words.iter(), 6);
+
+    if before_near.iter().any(|w| is_otp_marker_word(w))
+        || after_near.iter().any(|w| is_otp_marker_word(w))
+    {
+        return true;
+    }
+
+    let has_strong_before = before_near.iter().any(|w| is_strong_code_word(w));
+    let has_strong_after = after_near.iter().any(|w| is_strong_code_word(w));
+    let has_support = before_near
+        .iter()
+        .chain(after_near.iter())
+        .any(|w| is_support_context_word(w));
+
+    (has_strong_before || has_strong_after) && has_support
+}
+
+fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &CandidateContext) -> bool {
+    let before_near = near_words(ctx.before_words.iter().rev(), 8);
+    let after_near = near_words(ctx.after_words.iter(), 6);
 
     let has_strong_before = before_near.iter().any(|w| is_strong_code_word(w));
     let has_strong_after = after_near.iter().any(|w| is_strong_code_word(w));
@@ -1233,6 +1816,16 @@ fn has_digital_code_context(body: &str, end: usize, ctx: &CandidateContext) -> b
         .chain(after_near.iter())
         .any(|w| is_support_context_word(w));
     if (has_verb_before || has_verb_after) && has_support_any {
+        return true;
+    }
+
+    // Короткий заголовок авторизации на предыдущей строке (`MedDemo 2FA\nEnter 942-018`).
+    if has_verb_before && previous_line_has_auth_header(body, start) {
+        return true;
+    }
+
+    // Явно выделенное обратными кавычками число после глагола ввода (`enter `573820``).
+    if has_verb_before && is_backtick_wrapped(body, start, end) {
         return true;
     }
 

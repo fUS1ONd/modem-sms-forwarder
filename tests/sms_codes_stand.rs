@@ -63,10 +63,32 @@ fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
     }
 }
 
-#[test]
-fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
+fn assert_plain_without_markup(payload: &Value) {
+    assert!(payload.get("parse_mode").is_none());
+    assert!(payload.get("entities").is_none());
+    assert!(payload.get("reply_markup").is_none());
+    assert_eq!(payload["link_preview_options"]["is_disabled"], true);
+}
+
+fn inject_text(state_dir: &std::path::Path, sender: &str, text: &str) {
+    let mut stdin = Cursor::new(text.as_bytes());
+    run_with_stdin(
+        &args(&[
+            "inject",
+            "--stdin",
+            "--sender",
+            sender,
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]),
+        &mut stdin,
+    )
+    .unwrap();
+}
+
+fn start_ready_local_stand(prefix: &str) -> (PathBuf, StandInstance) {
     let state_dir = tempfile::Builder::new()
-        .prefix("msf-codes-")
+        .prefix(prefix)
         .tempdir()
         .unwrap()
         .keep();
@@ -80,8 +102,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
         log_level: "info".into(),
         mode: StandMode::Local,
     };
-    let mut stand = StandInstance::start(&opts).unwrap();
-    let mut empty = Cursor::new(Vec::<u8>::new());
+    let stand = StandInstance::start(&opts).unwrap();
 
     // Ждём первичный опрос пустого виртуального ящика HiLink.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -92,6 +113,185 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
         }
         thread::sleep(Duration::from_millis(50));
     }
+
+    (state_dir, stand)
+}
+
+fn assert_socks5_telegram_only(parsed: &Value) {
+    for req in parsed["socks5_requests"].as_array().unwrap() {
+        assert_eq!(req["atyp"], 3);
+        assert_eq!(req["domain"], "api.telegram.org");
+        assert_eq!(req["port"], 443);
+        assert_eq!(req["allowed"], true);
+    }
+}
+
+#[test]
+fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
+    let (state_dir, mut stand) = start_ready_local_stand("msf-codes-ext-");
+    let mut empty = Cursor::new(Vec::<u8>::new());
+
+    let scenarios: &[(&str, &str, &[&str], &[&str])] = &[
+        // Google G- (выделяется и копируется только 6 цифр)
+        (
+            "Google",
+            "G-012345 is your Google verification code.",
+            &["012345"],
+            &["012345"],
+        ),
+        // Дефисный 3-3 (выделяется с дефисом, копируется без дефиса)
+        (
+            "ExampleCloud",
+            "Your code is 012-345",
+            &["012-345"],
+            &["012345"],
+        ),
+        // Буквенно-цифровой с сохранением регистра
+        ("ExampleID", "Код входа: A7b9X2", &["A7b9X2"], &["A7b9X2"]),
+        // WebOTP с доменом (в теле и в строке привязки)
+        (
+            "ExampleWeb",
+            "Ваш код подтверждения: 123456.\n\n@example.com #123456",
+            &["123456", "123456"],
+            &["123456"],
+        ),
+        // Android SMS Retriever с <#> и 11-символьным хешем (хеш не выделяется)
+        (
+            "ExampleApp",
+            "<#> Ваш код подтверждения VoltMail: 419283\nFA+9qCX9VSu",
+            &["419283"],
+            &["419283"],
+        ),
+        // Смесь 3-3 и слитного кода: 2 выделения, 1 кнопка
+        (
+            "ExampleMix",
+            "🔐 Код входа 012-345 (без дефиса: 012345).",
+            &["012-345", "012345"],
+            &["012345"],
+        ),
+        // Несколько разных кодов, чувствительность к регистру и повтор
+        (
+            "ExampleMulti",
+            "Код: 0042. Основной OTP: Ab12Cd. Резервный OTP: ab12cd. Повтор: Ab12Cd.",
+            &["0042", "Ab12Cd", "ab12cd", "Ab12Cd"],
+            &["0042", "Ab12Cd", "ab12cd"],
+        ),
+        // Отрицательный пример: без entities и reply_markup
+        (
+            "ExampleShop",
+            "Оплата 1500 ₽ по карте *4321 за заказ №849201. Промокод SALE2026. https://example.invalid/order/123456",
+            &[],
+            &[],
+        ),
+    ];
+
+    for &(sender, body, _, _) in scenarios {
+        inject_text(&state_dir, sender, body);
+    }
+
+    // Дополнительно проверяем генератор по фиксированному seed для Google/hyphen/alnum.
+    let seeded_google = generator::generate(Format::Google, Some(1), 777).unwrap();
+    let expected_google_digits = seeded_google[0]
+        .content
+        .strip_prefix("G-")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    run_with_stdin(
+        &args(&[
+            "generate",
+            "--format",
+            "google",
+            "--count",
+            "1",
+            "--seed",
+            "777",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]),
+        &mut empty,
+    )
+    .unwrap();
+
+    let total_expected = scenarios.len() + 1;
+    let out = run_with_stdin(
+        &args(&[
+            "messages",
+            "--wait",
+            &total_expected.to_string(),
+            "--timeout-ms",
+            "15000",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]),
+        &mut empty,
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    let msgs = parsed["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), total_expected);
+
+    for (msg, &(sender, body, expected_subs, expected_btns)) in msgs.iter().zip(scenarios) {
+        let p = &msg["payload"];
+        let text = p["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{sender} · SIM 0012\n"))
+                && text.ends_with(&format!("\n\n{body}")),
+            "unexpected text: {text:?}"
+        );
+        if expected_subs.is_empty() {
+            assert_plain_without_markup(p);
+        } else {
+            assert!(p.get("parse_mode").is_none());
+            assert_eq!(p["link_preview_options"]["is_disabled"], true);
+            assert_eq!(recover_utf16_entities(p), expected_subs);
+            assert_copy_buttons(p, expected_btns);
+        }
+    }
+
+    let p_gen = &msgs[scenarios.len()]["payload"];
+    assert!(p_gen.get("parse_mode").is_none());
+    assert_eq!(p_gen["link_preview_options"]["is_disabled"], true);
+    assert_eq!(
+        recover_utf16_entities(p_gen),
+        [expected_google_digits.as_str()]
+    );
+    assert_copy_buttons(p_gen, &[expected_google_digits.as_str()]);
+
+    assert_socks5_telegram_only(&parsed);
+
+    stand.stop();
+
+    let log = fs::read_to_string(state_dir.join(FORWARDER_LOG_NAME)).unwrap();
+    for secret in [
+        "012345",
+        "012-345",
+        "A7b9X2",
+        "123456",
+        "419283",
+        "FA+9qCX9VSu",
+        "Ab12Cd",
+        "ab12cd",
+        "0042",
+        "SALE2026",
+        "849201",
+        "Скопировать",
+        "copy_text",
+        LOCAL_SYNTHETIC_TOKEN,
+        expected_google_digits.as_str(),
+    ] {
+        assert!(!log.contains(secret), "утечка {secret:?} в логе: {log}");
+    }
+
+    cleanup_state_dir(&state_dir).unwrap();
+}
+
+#[test]
+fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
+    let (state_dir, mut stand) = start_ready_local_stand("msf-codes-");
+    let mut empty = Cursor::new(Vec::<u8>::new());
 
     // 1. Произвольная SMS с эмодзи, шумом и повтором кода.
     let custom = "🔐 Карта *4321. Сумма 1500 ₽. Код: 0042. OTP: 123456. Повтор: 0042";
@@ -229,12 +429,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     assert_eq!(after["count"], 5);
 
     // Весь трафик прошёл через локальный SOCKS5h.
-    for req in parsed["socks5_requests"].as_array().unwrap() {
-        assert_eq!(req["atyp"], 3);
-        assert_eq!(req["domain"], "api.telegram.org");
-        assert_eq!(req["port"], 443);
-        assert_eq!(req["allowed"], true);
-    }
+    assert_socks5_telegram_only(&parsed);
 
     stand.stop();
 
