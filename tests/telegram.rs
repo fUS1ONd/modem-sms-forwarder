@@ -488,6 +488,8 @@ fn sends_neutral_test_message_via_socks5h_domain_with_auth() {
     assert_eq!(body["text"], TEST_MESSAGE);
     assert_eq!(body["link_preview_options"]["is_disabled"], true);
     assert!(body.get("parse_mode").is_none());
+    assert!(body.get("entities").is_none());
+    assert!(body.get("reply_markup").is_none());
 }
 
 #[test]

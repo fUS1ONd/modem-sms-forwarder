@@ -3,6 +3,7 @@
 use crate::{
     Config, Secrets, hilink,
     sms::{Formatter, Inbox, Notification},
+    sms_codes::MessageMarkup,
     telegram::{self, DeliveryError},
 };
 use jiff::Timestamp;
@@ -27,14 +28,14 @@ impl Outgoing {
     fn attempt(
         &self,
         format: &Formatter,
-        send: &mut impl FnMut(&str) -> Result<(), DeliveryError>,
+        send: &mut impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
     ) -> Option<(&'static str, Result<(), DeliveryError>)> {
         match self {
-            Self::Sms(item) => Some(("sms", send(&item.text))),
-            Self::Notice { kind, text } => Some((kind, send(text))),
+            Self::Sms(item) => Some(("sms", send(&item.text, item.markup.as_ref()))),
+            Self::Notice { kind, text } => Some((kind, send(text, None))),
             Self::Outage(notice) => {
                 let (kind, text) = notice.message(format)?;
-                let result = send(&text);
+                let result = send(&text, None);
                 if matches!(result, Ok(()) | Err(DeliveryError::RequestRejected)) {
                     notice.finish(kind, result.is_ok());
                 }
@@ -94,7 +95,7 @@ pub fn tasks(config: Config, secrets: Secrets) -> (impl FnOnce(), impl FnOnce())
             deliver(
                 &shared,
                 rx,
-                |text| client.send(text),
+                |text, markup| client.send_with_markup(text, markup),
                 Instant::now,
                 thread::sleep,
             )
@@ -243,13 +244,13 @@ fn poll(
 
 fn notice(
     shared: &Shared,
-    send: &mut impl FnMut(&str) -> Result<(), DeliveryError>,
+    send: &mut impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
     sleep: &mut impl FnMut(Duration),
     text: &str,
     mut event: Value,
 ) {
     // Сводка и предупреждение об отклонении не открывают новый инцидент, но лимит действует и для следующей SMS.
-    let result = send(text);
+    let result = send(text, None);
     event["attempt"] = 1.into();
     event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
     if let Err(error) = result {
@@ -271,7 +272,7 @@ fn notice(
 fn deliver(
     shared: &Shared,
     rx: mpsc::Receiver<Outgoing>,
-    mut send: impl FnMut(&str) -> Result<(), DeliveryError>,
+    mut send: impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
     clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) {
@@ -439,7 +440,8 @@ mod tests {
         deliver(
             &shared,
             rx,
-            |text| {
+            |text, markup| {
+                assert!(markup.is_none());
                 sent.push(text.to_owned());
                 match sent.len() {
                     1 => Err(DeliveryError::ChannelUnavailable),
@@ -497,7 +499,7 @@ mod tests {
         deliver(
             &shared,
             rx,
-            |text| {
+            |text, _markup| {
                 attempts.push(text.lines().last().unwrap().to_owned());
                 match attempts.len() {
                     1 => Err(DeliveryError::ChannelUnavailable),
@@ -650,7 +652,7 @@ mod poll_tests {
             deliver(
                 &shared,
                 rx,
-                |text| {
+                |text, _markup| {
                     if let Some((_, body)) = text.split_once("\n\n") {
                         messages.push(body.to_owned());
                         if retry && messages.len() == 1 {

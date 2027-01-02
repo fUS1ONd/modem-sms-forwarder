@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
-use crate::{Filters, hilink::Sms};
+use crate::{
+    Filters,
+    hilink::Sms,
+    sms_codes::{self, MessageMarkup},
+};
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use ring::digest::{Context, SHA256};
 use std::time::Instant;
@@ -31,6 +35,7 @@ impl Filters {
 pub(crate) struct Notification {
     pub sender: String,
     pub text: String,
+    pub markup: Option<MessageMarkup>,
     pub detected: Instant,
     received: Option<Timestamp>,
 }
@@ -80,13 +85,14 @@ impl<'a> Formatter<'a> {
             "обнаружено "
         };
         let time = self.time(received.unwrap_or(now));
-        let text = format!(
-            "{} · SIM {}\n{prefix}{time}\n\n{}",
-            sms.sender, self.suffix, sms.content
-        );
+        let header = format!("{} · SIM {}\n{prefix}{time}\n\n", sms.sender, self.suffix);
+        let extraction = sms_codes::extract(&sms.content);
+        let text = format!("{header}{}", sms.content);
+        let markup = sms_codes::build_markup(&text, header.len(), &sms.content, &extraction);
         Notification {
             sender: sms.sender,
             text,
+            markup,
             detected,
             received,
         }
@@ -264,5 +270,48 @@ mod tests {
         assert!(filter.excludes("БАнК"));
         assert!(!filter.excludes("Банк+"));
         assert!(!filter.excludes(" Банк"));
+    }
+
+    #[test]
+    fn extracts_codes_only_from_sms_body_never_from_header() {
+        let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        let now = "2026-03-01T10:00:00Z".parse().unwrap();
+
+        let no_code = format.notification(
+            sms(
+                1,
+                "Код 999999",
+                "2026-02-28 11:22:33",
+                "Оплата 1500 ₽ выполнена",
+            ),
+            now,
+            Instant::now(),
+        );
+        assert!(no_code.markup.is_none());
+
+        let with_code = format.notification(
+            sms(
+                2,
+                "Код 999999 🚀",
+                "2026-02-28 11:22:33",
+                "🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456",
+            ),
+            now,
+            Instant::now(),
+        );
+        assert_eq!(
+            with_code.text,
+            "Код 999999 🚀 · SIM 0012\n28.02.2026 11:22:33 МСК\n\n🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456"
+        );
+        let markup = with_code.markup.expect("должно быть оформление кодов");
+        assert_eq!(markup.copy_buttons, vec!["0042", "123456"]);
+        let units: Vec<u16> = with_code.text.encode_utf16().collect();
+        let recovered: Vec<String> = markup
+            .entities
+            .iter()
+            .map(|e| String::from_utf16(&units[e.offset..e.offset + e.length]).unwrap())
+            .collect();
+        assert_eq!(recovered, vec!["0042", "0042", "123456"]);
     }
 }

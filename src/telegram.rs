@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{Secrets, Telegram, tls};
+use crate::{Secrets, Telegram, sms_codes::MessageMarkup, tls};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -61,11 +61,44 @@ struct SendMessagePayload<'a> {
     chat_id: i64,
     text: &'a str,
     link_preview_options: LinkPreviewOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entities: Option<Vec<MessageEntityPayload>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<ReplyMarkupPayload>,
+}
+
+#[derive(Serialize)]
+struct MessageEntityPayload {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    offset: usize,
+    length: usize,
+}
+
+#[derive(Serialize)]
+struct ReplyMarkupPayload {
+    inline_keyboard: Vec<[InlineKeyboardButtonPayload; 1]>,
+}
+
+#[derive(Serialize)]
+struct InlineKeyboardButtonPayload {
+    text: String,
+    copy_text: CopyTextButtonPayload,
+}
+
+#[derive(Serialize)]
+struct CopyTextButtonPayload {
+    text: String,
 }
 
 #[derive(Serialize)]
 struct LinkPreviewOptions {
     is_disabled: bool,
+}
+
+enum SendAttemptError {
+    MarkupRejected,
+    Delivery(DeliveryError),
 }
 
 #[derive(Deserialize)]
@@ -222,6 +255,89 @@ fn is_message_rejection(description: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn is_markup_rejection(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    if [
+        "can't parse entities",
+        "reply_markup",
+        "reply markup",
+        "inline_keyboard",
+        "inline keyboard",
+        "copy_text",
+        "copy text",
+        "parse_mode",
+        "parse mode",
+        "button_",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "entity" | "entities" | "button" | "buttons" | "keyboard" | "markup"
+            )
+        })
+}
+
+fn classify_send_attempt(
+    status: u16,
+    body: &[u8],
+    allow_markup_fallback: bool,
+) -> Result<(), SendAttemptError> {
+    if allow_markup_fallback && status == 400 {
+        let parsed: Option<TelegramResponse> = serde_json::from_slice(body).ok();
+        if let Some(resp) = parsed
+            && !resp.ok
+            && resp.error_code == Some(400)
+            && resp.description.as_deref().is_some_and(is_markup_rejection)
+        {
+            return Err(SendAttemptError::MarkupRejected);
+        }
+    }
+    classify_response(status, body).map_err(SendAttemptError::Delivery)
+}
+
+fn build_markup_fields(
+    markup: Option<&MessageMarkup>,
+) -> (
+    Option<Vec<MessageEntityPayload>>,
+    Option<ReplyMarkupPayload>,
+) {
+    let Some(markup) = markup else {
+        return (None, None);
+    };
+    if markup.entities.is_empty() || markup.copy_buttons.is_empty() {
+        return (None, None);
+    }
+    let entities = markup
+        .entities
+        .iter()
+        .map(|entity| MessageEntityPayload {
+            kind: "code",
+            offset: entity.offset,
+            length: entity.length,
+        })
+        .collect();
+    let inline_keyboard = markup
+        .copy_buttons
+        .iter()
+        .map(|value| {
+            [InlineKeyboardButtonPayload {
+                text: format!("📋 Скопировать {value}"),
+                copy_text: CopyTextButtonPayload {
+                    text: value.clone(),
+                },
+            }]
+        })
+        .collect();
+    (Some(entities), Some(ReplyMarkupPayload { inline_keyboard }))
+}
+
 fn classify_error_payload(code: u16, parsed: Option<&TelegramResponse>) -> DeliveryError {
     match code {
         429 => DeliveryError::RateLimited {
@@ -362,13 +478,50 @@ impl Client {
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), DeliveryError> {
+        self.send_with_markup(text, None)
+    }
+
+    pub fn send_with_markup(
+        &mut self,
+        text: &str,
+        markup: Option<&MessageMarkup>,
+    ) -> Result<(), DeliveryError> {
+        match self.send_once(text, markup) {
+            Ok(()) => Ok(()),
+            Err(SendAttemptError::MarkupRejected) => {
+                // Единственный переход к обычному тексту без entities и reply_markup.
+                match self.send_once(text, None) {
+                    Ok(()) => Ok(()),
+                    Err(SendAttemptError::Delivery(err)) => Err(err),
+                    Err(SendAttemptError::MarkupRejected) => Err(DeliveryError::RequestRejected),
+                }
+            }
+            Err(SendAttemptError::Delivery(err)) => Err(err),
+        }
+    }
+
+    fn send_once(
+        &mut self,
+        text: &str,
+        markup: Option<&MessageMarkup>,
+    ) -> Result<(), SendAttemptError> {
         self.sent.store(false, Ordering::Release);
+        let (entities, reply_markup) = build_markup_fields(markup);
+        let allow_markup_fallback = entities.is_some() || reply_markup.is_some();
         let payload = SendMessagePayload {
             chat_id: self.chat_id,
             text,
             link_preview_options: LinkPreviewOptions { is_disabled: true },
+            entities,
+            reply_markup,
         };
-        let body = serde_json::to_string(&payload).map_err(|_| DeliveryError::RequestRejected)?;
+        let body = match serde_json::to_string(&payload) {
+            Ok(body) => body,
+            Err(_) if allow_markup_fallback => {
+                return self.send_once(text, None);
+            }
+            Err(_) => return Err(SendAttemptError::Delivery(DeliveryError::RequestRejected)),
+        };
 
         let mut response = self
             .agent
@@ -376,11 +529,11 @@ impl Client {
             .header("Content-Type", "application/json")
             .send(&body)
             .map_err(|_| {
-                if self.sent.load(Ordering::Acquire) {
+                SendAttemptError::Delivery(if self.sent.load(Ordering::Acquire) {
                     DeliveryError::ResponseLost
                 } else {
                     DeliveryError::ChannelUnavailable
-                }
+                })
             })?;
         let status = response.status().as_u16();
         let bytes = response
@@ -388,7 +541,232 @@ impl Client {
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
-            .map_err(|_| DeliveryError::ResponseLost)?;
-        classify_response(status, &bytes)
+            .map_err(|_| SendAttemptError::Delivery(DeliveryError::ResponseLost))?;
+        classify_send_attempt(status, &bytes, allow_markup_fallback)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_markup_and_keyboard_rejections_without_false_positives() {
+        for desc in [
+            "Bad Request: can't parse entities: Can't find end of the entity",
+            "Bad Request: ENTITY_BOUNDS_INVALID",
+            "Bad Request: message entities invalid",
+            "Bad Request: reply_markup is invalid",
+            "Bad Request: can't parse reply keyboard markup JSON object",
+            "Bad Request: inline_keyboard must be an array",
+            "Bad Request: inline keyboard button text is empty",
+            "Bad Request: BUTTON_COPY_TEXT_INVALID",
+            "Bad Request: invalid copy_text field",
+        ] {
+            assert!(
+                is_markup_rejection(desc),
+                "expected markup rejection: {desc}"
+            );
+        }
+        for desc in [
+            "Bad Request: chat not found",
+            "Bad Request: PEER_ID_INVALID",
+            "Bad Request: MESSAGE IS TOO LONG",
+            "Bad Request: message text is empty",
+            "Bad Request: identity verification failed",
+            "Forbidden: bot was blocked by the user",
+        ] {
+            assert!(
+                !is_markup_rejection(desc),
+                "unexpected markup rejection: {desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_http_400_markup_rejection_only_when_fallback_allowed() {
+        let entity_err =
+            br#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
+        let copy_err = br#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#;
+        let chat_err =
+            br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        let missing_desc = br#"{"ok":false,"error_code":400}"#;
+
+        assert!(matches!(
+            classify_send_attempt(400, entity_err, true),
+            Err(SendAttemptError::MarkupRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, copy_err, true),
+            Err(SendAttemptError::MarkupRejected)
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, entity_err, false),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, chat_err, true),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+        assert!(matches!(
+            classify_send_attempt(400, missing_desc, true),
+            Err(SendAttemptError::Delivery(DeliveryError::ResponseLost))
+        ));
+        assert!(matches!(
+            classify_send_attempt(200, entity_err, true),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+        assert!(matches!(
+            classify_send_attempt(
+                429,
+                br#"{"ok":false,"error_code":429,"parameters":{"retry_after":5}}"#,
+                true
+            ),
+            Err(SendAttemptError::Delivery(DeliveryError::RateLimited {
+                retry_after: Some(5)
+            }))
+        ));
+        assert!(matches!(
+            classify_send_attempt(502, b"bad gateway", true),
+            Err(SendAttemptError::Delivery(
+                DeliveryError::ChannelUnavailable
+            ))
+        ));
+    }
+
+    #[test]
+    fn fallback_resets_sent_flag_before_second_attempt() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::{TcpListener, TcpStream},
+            thread,
+        };
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["telegram.test.invalid".to_owned()]).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_der = rustls::pki_types::CertificateDer::from(leaf_cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], key_der)
+                .unwrap(),
+        );
+
+        let tg_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tg_port = tg_listener.local_addr().unwrap().port();
+        let tg_handle = thread::spawn(move || {
+            let (stream, _) = tg_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut reader = BufReader::new(&mut tls);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let resp_body = r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+            reader.get_mut().flush().unwrap();
+        });
+
+        // Прокси пропускает 1-е соединение и обрывает 2-е до отправки HTTP-байтов.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_handle = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut client, _) = proxy_listener.accept().unwrap();
+                let mut head = [0u8; 2];
+                client.read_exact(&mut head).unwrap();
+                let mut methods = vec![0u8; head[1] as usize];
+                client.read_exact(&mut methods).unwrap();
+                if attempt == 1 {
+                    drop(client);
+                    break;
+                }
+                client.write_all(&[5, 0]).unwrap();
+                let mut req = [0u8; 4];
+                client.read_exact(&mut req).unwrap();
+                let mut dlen = [0u8; 1];
+                client.read_exact(&mut dlen).unwrap();
+                let mut dname = vec![0u8; dlen[0] as usize];
+                client.read_exact(&mut dname).unwrap();
+                let mut pbuf = [0u8; 2];
+                client.read_exact(&mut pbuf).unwrap();
+                let mut upstream = TcpStream::connect(("127.0.0.1", tg_port)).unwrap();
+                client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let mut c_read = client.try_clone().unwrap();
+                let mut u_write = upstream.try_clone().unwrap();
+                let t = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c_read, &mut u_write);
+                    let _ = u_write.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = t.join();
+            }
+        });
+
+        let cfg = Telegram {
+            chat_id: 42,
+            socks5_proxy: format!("socks5h://127.0.0.1:{proxy_port}"),
+        };
+        let secrets = Secrets::parse("TELEGRAM_BOT_TOKEN=123:marker_tok").unwrap();
+        let mut client = Client::with(
+            &cfg,
+            &secrets,
+            &format!("https://telegram.test.invalid:{tg_port}"),
+            vec![Certificate::from_der(&ca_der).to_owned()],
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let markup = MessageMarkup {
+            entities: vec![crate::sms_codes::CodeEntity {
+                offset: 5,
+                length: 6,
+            }],
+            copy_buttons: vec!["012345".into()],
+        };
+        let err = client
+            .send_with_markup("Код: 012345", Some(&markup))
+            .unwrap_err();
+        proxy_handle.join().unwrap();
+        tg_handle.join().unwrap();
+        assert_eq!(err, DeliveryError::ChannelUnavailable);
     }
 }
