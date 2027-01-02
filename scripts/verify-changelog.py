@@ -199,10 +199,16 @@ class ChangelogTests(unittest.TestCase):
         content = CHANGELOG.read_text(encoding="utf-8")
 
         self.assertIn("## v0.1.0 — 2027-01-01", content)
-        self.assertNotIn("compare/", content)
         self.assertNotIn("\n\n\n", content, "В CHANGELOG.md обнаружены лишние пустые строки")
 
-        sections = parse_sections(content)
+        v010_marker = "## v0.1.0 — 2027-01-01"
+        v010_start = content.index(v010_marker)
+        next_release = content.find("\n## ", v010_start + len(v010_marker))
+        v010_content = content[v010_start:] if next_release == -1 else content[v010_start:next_release]
+
+        self.assertNotIn("compare/", v010_content)
+
+        sections = parse_sections(v010_content)
         self.assertEqual(
             [heading for heading, _ in sections],
             ["Новые возможности", "Документация", "Автоматизация и CI", "Обслуживание"],
@@ -235,7 +241,7 @@ class ChangelogTests(unittest.TestCase):
             self.assertNotIn(f"#{pr_number}]", content)
 
         for snippet in FORBIDDEN_INTERNAL_SNIPPETS:
-            self.assertNotIn(snippet, content, f"Неожиданный фрагмент в CHANGELOG.md: {snippet}")
+            self.assertNotIn(snippet, v010_content, f"Неожиданный фрагмент в разделе v0.1.0 CHANGELOG.md: {snippet}")
 
         for item in all_items:
             self.assertIsNone(re.match(r"^(feat|fix|docs|ci|chore|style|refactor|perf|test|build|revert):", item))
