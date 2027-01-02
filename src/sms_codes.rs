@@ -498,8 +498,6 @@ fn collect_masked_card_spans(body: &str, spans: &mut Vec<(usize, usize)>) {
         s.len() >= 6
             && s.starts_with('*')
             && s.ends_with('*')
-            && s.chars().filter(|&c| c == '*').count() == 2
-            && !s.contains(['•', '·'])
             && s[1..s.len() - 1]
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '-')
@@ -956,7 +954,8 @@ fn is_symmetric_asterisk_wrapped(body: &str, start: usize, end: usize) -> bool {
 
 fn has_clean_digital_boundaries(body: &str, start: usize, end: usize) -> bool {
     if is_symmetric_asterisk_wrapped(body, start, end) {
-        return true;
+        return has_clean_before_boundary(body, start - 1)
+            && has_clean_after_boundary(body, end + 1);
     }
     has_clean_before_boundary(body, start) && has_clean_after_boundary(body, end)
 }
@@ -1262,6 +1261,7 @@ fn is_noise_label_word(word: &str) -> bool {
             | "тел"
             | "телефон"
             | "телефона"
+            | "phone"
             | "call"
             | "dial"
             | "карта"
@@ -1363,7 +1363,6 @@ fn is_otp_marker_word(word: &str) -> bool {
             | "2fa"
             | "mfa"
             | "3ds"
-            | "3d"
             | "3d-secure"
             | "3-d-secure"
             | "2fa-код"
@@ -1736,8 +1735,14 @@ fn has_modified_non_auth_code_phrase(words: &[String]) -> bool {
 }
 
 fn is_noise_candidate(body: &str, start: usize, end: usize, ctx: &CandidateContext) -> bool {
-    // 1. Непосредственная валюта/единица измерения/год/бонусы сразу после числа.
-    let after_trimmed = body[end..].trim_start_matches(|c: char| c.is_whitespace());
+    // 1. Непосредственная валюта/единица измерения/год/бонусы сразу после числа
+    // (включая случаи снаружи симметричной обёртки `*...*`).
+    let (eff_start, eff_end) = if is_symmetric_asterisk_wrapped(body, start, end) {
+        (start - 1, end + 1)
+    } else {
+        (start, end)
+    };
+    let after_trimmed = body[eff_end..].trim_start_matches(|c: char| c.is_whitespace());
     if after_trimmed.starts_with(is_currency_symbol) || after_trimmed.starts_with('%') {
         return true;
     }
@@ -1746,7 +1751,7 @@ fn is_noise_candidate(body: &str, start: usize, end: usize, ctx: &CandidateConte
     {
         return true;
     }
-    if first_non_space_is_currency_prefix(body, start) {
+    if first_non_space_is_currency_prefix(body, eff_start) {
         return true;
     }
 
@@ -1904,28 +1909,8 @@ fn previous_line_is_auth_header_line(body: &str, start: usize, require_colon: bo
     if words.is_empty() || words.len() > 8 {
         return false;
     }
-    let has_auth_word = words.iter().any(|w| {
-        is_otp_marker_word(w)
-            || matches!(
-                w.as_str(),
-                "подтверждение"
-                    | "подтверждения"
-                    | "проверка"
-                    | "проверки"
-                    | "авторизация"
-                    | "авторизации"
-                    | "вход"
-                    | "входа"
-                    | "verification"
-                    | "confirmation"
-                    | "authentication"
-                    | "sign-in"
-                    | "signin"
-                    | "login"
-                    | "2-step"
-                    | "two-step"
-            )
-    }) || has_3d_secure_phrase(&words);
+    let has_auth_word =
+        words.iter().any(|w| is_auth_step_marker(w)) || has_3d_secure_phrase(&words);
     if !has_auth_word {
         return false;
     }
@@ -1944,13 +1929,21 @@ fn previous_line_is_auth_header_line(body: &str, start: usize, require_colon: bo
     true
 }
 
-fn previous_line_has_auth_header(body: &str, start: usize) -> bool {
-    previous_line_is_auth_header_line(body, start, false)
-}
-
 fn candidate_is_own_line(body: &str, start: usize, end: usize) -> bool {
-    let line_before = body[..start].rsplit('\n').next().unwrap_or(&body[..start]);
-    let line_after = body[end..].split('\n').next().unwrap_or(&body[end..]);
+    let (eff_start, eff_end) = if is_symmetric_asterisk_wrapped(body, start, end) {
+        (start - 1, end + 1)
+    } else {
+        (start, end)
+    };
+    let line_before = body[..eff_start]
+        .rsplit('\n')
+        .next()
+        .unwrap_or(&body[..eff_start]);
+    let line_after = body[eff_end..]
+        .split('\n')
+        .next()
+        .unwrap_or(&body[eff_end..])
+        .trim_end_matches('\r');
     line_before
         .chars()
         .all(|c| is_horizontal_space(c) || matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`'))
@@ -2052,16 +2045,20 @@ fn is_auth_number_qualifier(word: &str) -> bool {
 
 fn has_auth_number_phrase(words: &[String]) -> bool {
     for (i, w) in words.iter().enumerate() {
-        if w == "number"
-            && i > 0
-            && is_auth_number_qualifier(&words[i - 1])
-            && !words[..i - 1]
+        if w == "number" && i > 0 && is_auth_number_qualifier(&words[i - 1]) {
+            let is_ssn = words[i - 1] == "security" && i >= 2 && words[i - 2] == "social";
+            let noise_before = words[..i - 1]
                 .iter()
                 .rev()
                 .take(3)
-                .any(|prev| is_noise_label_word(prev))
-        {
-            return true;
+                .any(|prev| is_noise_label_word(prev));
+            let noise_after = words[i + 1..]
+                .iter()
+                .take(3)
+                .any(|next| is_noise_label_word(next));
+            if !is_ssn && !noise_before && !noise_after {
+                return true;
+            }
         }
     }
     false
@@ -2103,14 +2100,15 @@ fn is_auth_step_marker(word: &str) -> bool {
         )
 }
 
-fn is_auth_arrow_prompt(body: &str, start: usize, before_near: &[&str]) -> bool {
+fn is_auth_arrow_prompt(body: &str, start: usize, before_words: &[String]) -> bool {
     let before_trimmed = body[..start].trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`')
     });
     let ends_with_arrow = ["->", "→", "=>", "⇒"]
         .iter()
         .any(|arrow| before_trimmed.ends_with(arrow));
-    ends_with_arrow && before_near.iter().any(|w| is_auth_step_marker(w))
+    let tail = &before_words[before_words.len().saturating_sub(8)..];
+    ends_with_arrow && (tail.iter().any(|w| is_auth_step_marker(w)) || has_3d_secure_phrase(tail))
 }
 
 fn is_secrecy_warning_clause(words: &[String]) -> bool {
@@ -2190,7 +2188,7 @@ fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &Candidat
     }
 
     // Стрелочный разделитель после заголовка проверки (`2-step check -> 490173`).
-    if is_auth_arrow_prompt(body, start, &before_near) {
+    if is_auth_arrow_prompt(body, start, &ctx.before_words) {
         return true;
     }
 
@@ -2212,7 +2210,7 @@ fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &Candidat
 
     // Короткий заголовок авторизации на предыдущей строке (`MedDemo 2FA\nEnter 942-018`)
     // либо отдельная строка с кодом сразу после заголовка с двоеточием.
-    if (has_verb_before && previous_line_has_auth_header(body, start))
+    if (has_verb_before && previous_line_is_auth_header_line(body, start, false))
         || (candidate_is_own_line(body, start, end)
             && previous_line_is_auth_header_line(body, start, true))
     {

@@ -9,7 +9,7 @@
 - **SHA-256 выборки:** `b5e519a44db32b776dacf9d543509a5a848092bec58e6ed751b3f9b9427eb6dc`
 - **Команда воспроизведения:**
   ```sh
-  SMS_CODES_EVAL_CORPUS=/root/modem-sms-forwarder/.scratch/sms-codes-holdout/holdout-v2.json \
+  SMS_CODES_EVAL_CORPUS=/path/to/holdout-v2.json \
     cargo test --locked --test sms_codes_eval -- --nocapture
   ```
 
