@@ -57,8 +57,7 @@ fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
     for (row, &value) in keyboard.iter().zip(expected) {
         let row = row.as_array().unwrap();
         assert_eq!(row.len(), 1);
-        assert_eq!(row[0]["text"], format!("Скопировать {value}"));
-        assert_eq!(row[0]["icon_custom_emoji_id"], "6021445064096486884");
+        assert_eq!(row[0]["text"], format!("📋 Скопировать {value}"));
         assert_eq!(row[0]["copy_text"]["text"], value);
         assert!(row[0].get("callback_data").is_none());
     }
