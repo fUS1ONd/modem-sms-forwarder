@@ -1176,6 +1176,12 @@ fn is_noise_label_word(word: &str) -> bool {
             | "договору"
             | "договором"
             | "contract"
+            | "бронь"
+            | "брони"
+            | "бронирование"
+            | "бронирования"
+            | "booking"
+            | "reservation"
             | "полис"
             | "полиса"
             | "policy"
@@ -1383,37 +1389,84 @@ fn is_support_context_word(word: &str) -> bool {
             | "одноразовой"
             | "одноразовым"
             | "одноразовое"
+            | "одноразовую"
             | "временный"
             | "временного"
             | "временной"
+            | "временное"
+            | "временную"
             | "секретный"
             | "секретного"
             | "секретной"
+            | "секретное"
+            | "секретную"
+            | "секретным"
+            | "секретная"
+            | "проверочную"
+            | "контрольный"
+            | "контрольного"
+            | "контрольной"
+            | "контрольное"
             | "двухфакторный"
             | "двухфакторного"
             | "двухфакторной"
+            | "двухфакторная"
+            | "двухфакторное"
+            | "двухэтапный"
+            | "двухэтапного"
+            | "двухэтапной"
+            | "двухэтапная"
+            | "двухэтапное"
             | "входа"
             | "войти"
             | "вход"
+            | "доступ"
+            | "доступа"
+            | "доступом"
+            | "доступе"
             | "авторизации"
             | "авторизация"
+            | "авторизовать"
             | "безопасности"
             | "активации"
             | "активация"
+            | "активировать"
             | "восстановление"
             | "восстановления"
+            | "восстановить"
             | "сброса"
             | "сброс"
+            | "сбросить"
+            | "разблокировка"
+            | "разблокировки"
+            | "разблокировать"
             | "операции"
             | "списания"
             | "перевода"
             | "платежа"
             | "подпись"
             | "подписания"
+            | "подписать"
             | "привязка"
             | "привязки"
+            | "привязать"
+            | "отвязать"
+            | "сопряжение"
+            | "сопряжения"
             | "регистрация"
             | "регистрации"
+            | "аккаунт"
+            | "аккаунта"
+            | "профиль"
+            | "профиля"
+            | "устройство"
+            | "устройства"
+            | "сессия"
+            | "сессии"
+            | "сессию"
+            | "почту"
+            | "почты"
+            | "e-mail"
             | "комбинация"
             | "комбинацию"
             | "комбинацией"
@@ -1424,14 +1477,32 @@ fn is_support_context_word(word: &str) -> bool {
             | "security"
             | "auth"
             | "authentication"
+            | "authenticate"
+            | "authorization"
+            | "authorize"
+            | "activation"
+            | "activate"
             | "login"
+            | "access"
+            | "unlock"
+            | "unlocking"
+            | "link"
+            | "linking"
+            | "bind"
+            | "binding"
+            | "pair"
+            | "pairing"
             | "sign-in"
             | "signin"
             | "sign"
             | "one-time"
             | "single-use"
             | "temporary"
+            | "secret"
             | "two-factor"
+            | "2-factor"
+            | "two-step"
+            | "2-step"
             | "recovery"
             | "approve"
             | "approval"
@@ -1455,17 +1526,35 @@ fn is_entry_verb(word: &str) -> bool {
         word,
         "введите"
             | "ввести"
+            | "вводя"
             | "ввода"
             | "ввод"
+            | "впишите"
+            | "подставьте"
+            | "продублируйте"
+            | "примените"
             | "наберите"
             | "используйте"
+            | "используя"
             | "укажите"
+            | "указав"
             | "enter"
+            | "entering"
             | "use"
-            | "type"
-            | "submit"
-            | "input"
             | "using"
+            | "type"
+            | "typing"
+            | "submit"
+            | "submitting"
+            | "input"
+            | "inputting"
+            | "provide"
+            | "providing"
+            | "apply"
+            | "applying"
+            | "insert"
+            | "inserting"
+            | "fill"
             | "with"
     )
 }
@@ -1765,6 +1854,33 @@ fn is_backtick_wrapped(body: &str, start: usize, end: usize) -> bool {
     body[..start].ends_with('`') && body[end..].starts_with('`')
 }
 
+fn is_code_role_qualifier(word: &str) -> bool {
+    if matches!(
+        word,
+        "step"
+            | "шаг"
+            | "шага"
+            | "этап"
+            | "этапа"
+            | "primary"
+            | "secondary"
+            | "backup"
+            | "reserve"
+            | "основной"
+            | "основного"
+            | "резервный"
+            | "резервного"
+    ) {
+        return true;
+    }
+    for prefix in ["step-", "шаг-", "этап-"] {
+        if let Some(rest) = word.strip_prefix(prefix) {
+            return rest.len() == 1 && rest.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
 fn has_alnum_otp_context(ctx: &CandidateContext) -> bool {
     let before_near = near_words(ctx.before_words.iter().rev(), 10);
     let after_near = near_words(ctx.after_words.iter(), 6);
@@ -1780,14 +1896,151 @@ fn has_alnum_otp_context(ctx: &CandidateContext) -> bool {
     let has_support = before_near
         .iter()
         .chain(after_near.iter())
-        .any(|w| is_support_context_word(w));
+        .any(|w| is_support_context_word(w) || is_code_role_qualifier(w));
 
     (has_strong_before || has_strong_after) && has_support
 }
 
+fn has_code_noun_pair(words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "число" | "ключ" | "комбинация" | "комбинацию" | "комбинацией"
+        )
+    }) && words.iter().any(|w| is_support_context_word(w))
+}
+
+fn is_auth_number_qualifier(word: &str) -> bool {
+    matches!(
+        word,
+        "confirmation"
+            | "verification"
+            | "security"
+            | "one-time"
+            | "single-use"
+            | "temporary"
+            | "secret"
+            | "auth"
+            | "authentication"
+            | "two-factor"
+            | "2-factor"
+            | "two-step"
+            | "2-step"
+            | "login"
+            | "sign-in"
+            | "signin"
+            | "access"
+    )
+}
+
+fn has_auth_number_phrase(words: &[String]) -> bool {
+    for (i, w) in words.iter().enumerate() {
+        if w == "number"
+            && i > 0
+            && is_auth_number_qualifier(&words[i - 1])
+            && !words[..i - 1]
+                .iter()
+                .rev()
+                .take(3)
+                .any(|prev| is_noise_label_word(prev))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_auth_step_marker(word: &str) -> bool {
+    is_otp_marker_word(word)
+        || matches!(
+            word,
+            "2-step"
+                | "two-step"
+                | "2-factor"
+                | "two-factor"
+                | "двухэтапный"
+                | "двухэтапного"
+                | "двухэтапной"
+                | "двухэтапная"
+                | "двухэтапное"
+                | "двухфакторный"
+                | "двухфакторного"
+                | "двухфакторной"
+                | "двухфакторная"
+                | "двухфакторное"
+                | "verification"
+                | "confirmation"
+                | "auth"
+                | "authentication"
+                | "login"
+                | "sign-in"
+                | "signin"
+                | "проверка"
+                | "проверки"
+                | "подтверждение"
+                | "подтверждения"
+                | "авторизация"
+                | "авторизации"
+                | "вход"
+                | "входа"
+        )
+}
+
+fn is_auth_arrow_prompt(body: &str, start: usize, before_near: &[&str]) -> bool {
+    let before_trimmed = body[..start].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '«' | '`')
+    });
+    let ends_with_arrow = ["->", "→", "=>", "⇒"]
+        .iter()
+        .any(|arrow| before_trimmed.ends_with(arrow));
+    ends_with_arrow && before_near.iter().any(|w| is_auth_step_marker(w))
+}
+
+fn is_secrecy_warning_clause(words: &[String]) -> bool {
+    let has_phrase = |pat: &[&str]| {
+        words
+            .windows(pat.len())
+            .any(|w| w.iter().map(String::as_str).eq(pat.iter().copied()))
+    };
+    has_phrase(&["никому", "не", "передавайте"])
+        || has_phrase(&["никому", "не", "сообщайте"])
+        || has_phrase(&["не", "передавайте", "никому"])
+        || has_phrase(&["не", "сообщайте", "никому"])
+        || has_phrase(&["не", "делитесь"])
+        || has_phrase(&["храните", "в", "тайне"])
+        || has_phrase(&["do", "not", "share"])
+        || has_phrase(&["don", "t", "share"])
+        || has_phrase(&["dont", "share"])
+        || has_phrase(&["never", "share"])
+        || has_phrase(&["keep", "it", "private"])
+        || has_phrase(&["keep", "this", "private"])
+        || has_phrase(&["keep", "it", "secret"])
+        || has_phrase(&["keep", "this", "secret"])
+}
+
+fn has_secrecy_warning_after(body: &str, end: usize) -> bool {
+    let after = &body[end..];
+    let clause = extract_clause_after(after, 0);
+    if is_secrecy_warning_clause(&tokenize_words(clause)) {
+        return true;
+    }
+    let rest = after[clause.len()..].trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '?' | ';' | ')' | ']' | '}' | '"' | '\'' | '»'
+            )
+    });
+    if rest.is_empty() {
+        return false;
+    }
+    let next_clause = extract_clause_after(rest, 0);
+    is_secrecy_warning_clause(&tokenize_words(next_clause))
+}
+
 fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &CandidateContext) -> bool {
     let before_near = near_words(ctx.before_words.iter().rev(), 8);
-    let after_near = near_words(ctx.after_words.iter(), 6);
+    let after_near = near_words(ctx.after_words.iter(), 8);
 
     let has_strong_before = before_near.iter().any(|w| is_strong_code_word(w));
     let has_strong_after = after_near.iter().any(|w| is_strong_code_word(w));
@@ -1796,15 +2049,24 @@ fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &Candidat
         return true;
     }
 
-    // Явные составные фразы без слова «код»/«OTP»: «проверочное число», «ключ подтверждения»,
-    // «одноразовый ключ», «временный ключ».
-    let has_pair_before = before_near.iter().any(|w| {
-        matches!(
-            *w,
-            "число" | "ключ" | "комбинация" | "комбинацию" | "комбинацией"
-        )
-    }) && before_near.iter().any(|w| is_support_context_word(w));
-    if has_pair_before {
+    // Явные составные фразы без слова «код»/«OTP»: «проверочное число», «секретное число»,
+    // «ключ подтверждения», «одноразовый ключ», «временный ключ» (до или после кода).
+    if has_code_noun_pair(&before_near) || has_code_noun_pair(&after_near) {
+        return true;
+    }
+
+    // Сочетания вида `confirmation number` / `security number` без шумового существительного
+    // (`order`, `booking`, `flight` и т.п.) непосредственно перед определителем.
+    let before_tail_start = ctx.before_words.len().saturating_sub(8);
+    let after_head_end = ctx.after_words.len().min(8);
+    if has_auth_number_phrase(&ctx.before_words[before_tail_start..])
+        || has_auth_number_phrase(&ctx.after_words[..after_head_end])
+    {
+        return true;
+    }
+
+    // Стрелочный разделитель после заголовка проверки (`2-step check -> 490173`).
+    if is_auth_arrow_prompt(body, start, &before_near) {
         return true;
     }
 
@@ -1816,6 +2078,11 @@ fn has_digital_code_context(body: &str, start: usize, end: usize, ctx: &Candidat
         .chain(after_near.iter())
         .any(|w| is_support_context_word(w));
     if (has_verb_before || has_verb_after) && has_support_any {
+        return true;
+    }
+
+    // Контекст подтверждения/проверки в сочетании с предупреждением о неразглашении после кода.
+    if has_support_any && has_secrecy_warning_after(body, end) {
         return true;
     }
 
