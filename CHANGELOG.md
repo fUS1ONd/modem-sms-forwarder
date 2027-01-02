@@ -3,6 +3,14 @@
 Все заметные изменения проекта фиксируются в этом файле.
 Файл формируется локально по истории Git с помощью закреплённой версии `git-cliff`.
 
+## v0.2.1 — 2027-01-02
+
+[Полное сравнение изменений](https://github.com/fUS1ONd/modem-sms-forwarder/compare/v0.2.0...v0.2.1)
+
+### Исправления
+
+- убрать эмодзи с кнопки копирования и перенести тело SMS в начало сообщения ([#64](https://github.com/fUS1ONd/modem-sms-forwarder/pull/64), [ff83a2e](https://github.com/fUS1ONd/modem-sms-forwarder/commit/ff83a2e2f038366a887e0dac68570280b39300f2))
+
 ## v0.2.0 — 2027-01-02
 
 [Полное сравнение изменений](https://github.com/fUS1ONd/modem-sms-forwarder/compare/v0.1.0...v0.2.0)
