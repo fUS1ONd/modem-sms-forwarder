@@ -1,4 +1,4 @@
-.PHONY: ci changelog check-changelog changelog-section verify-changelog
+.PHONY: ci changelog check-changelog changelog-section verify-changelog verify-release
 ci:
 	cargo fmt --all -- --check
 	cargo check --locked --all-targets
@@ -8,6 +8,7 @@ ci:
 	cargo audit
 	cargo deny check
 	$(MAKE) verify-changelog
+	$(MAKE) verify-release
 
 changelog:
 	python3 scripts/generate-changelog.py --output CHANGELOG.md
@@ -24,3 +25,11 @@ verify-changelog:
 	python3 scripts/verify-changelog.py
 	python3 scripts/test_changelog_edge_cases.py
 	python3 scripts/test_changelog_v2_edge_cases.py
+
+verify-release:
+	python3 scripts/test_verify_release_tag.py
+	python3 scripts/test_verify_release_tag_edge_cases.py
+	python3 scripts/test_build_release_archives.py
+	python3 scripts/test_build_release_archives_edge_cases.py
+	python3 scripts/test_publish_release.py
+	python3 scripts/test_publish_release_edge_cases.py
