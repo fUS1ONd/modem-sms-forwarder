@@ -5,10 +5,10 @@ const OFFLINE: &str = "503 Service Unavailable\nMARK_device";
 
 fn scenario(responses: &[&str], seconds: &[u64]) -> Vec<(u64, String)> {
     let (sent, requests) = modem::simulate(responses, |base| {
-        let shared = Shared {
-            config: Config::parse(include_str!("../config.example.toml")).unwrap(),
-            depth: AtomicUsize::new(0),
-        };
+        let shared = Shared::new(
+            Config::parse(include_str!("../config.example.toml")).unwrap(),
+            0,
+        );
         let modem = hilink::Client::new(base, Duration::from_secs(1), Duration::from_secs(1), None);
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
@@ -31,9 +31,10 @@ fn scenario(responses: &[&str], seconds: &[u64]) -> Vec<(u64, String)> {
                 deliver(
                     &shared,
                     pending,
-                    |text, _markup| {
+                    |target, text, _markup| {
+                        assert!(target.is_none());
                         sent.push((at, text.to_owned()));
-                        Ok(())
+                        Ok(DeliveryOutcome::Sent(None))
                     },
                     || now.get(),
                     |_| panic!("unexpected retry"),
@@ -129,10 +130,7 @@ fn retry_reflects_which_side_recovered_first() {
         let (sent, _) = modem::simulate(&[OFFLINE, OFFLINE, SESSION, EMPTY, PAGE, OK], |base| {
             let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
             config.formatting.timezone = "Asia/Tokyo".into();
-            let shared = Shared {
-                config,
-                depth: AtomicUsize::new(0),
-            };
+            let shared = Shared::new(config, 0);
             let (tx, rx) = mpsc::channel();
             let (release, resume) = mpsc::sync_channel(0);
             let start = Instant::now();
@@ -175,7 +173,8 @@ fn retry_reflects_which_side_recovered_first() {
                 deliver(
                     shared,
                     rx,
-                    |text, _markup| {
+                    |target, text, _markup| {
+                        assert!(target.is_none());
                         if std::mem::take(&mut first) {
                             assert!(text.contains("Модем не отвечает"));
                             return Err(DeliveryError::ChannelUnavailable);
@@ -184,7 +183,7 @@ fn retry_reflects_which_side_recovered_first() {
                         if !modem_first && sent.len() == 1 {
                             release.send(()).unwrap();
                         }
-                        Ok(())
+                        Ok(DeliveryOutcome::Sent(None))
                     },
                     Instant::now,
                     |delay| {
@@ -253,10 +252,7 @@ fn a_long_poll_interval_does_not_postpone_the_alert() {
     let (waits, _) = modem::simulate(&[OFFLINE; 3], |base| {
         let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
         config.polling.fast_interval_secs = 55;
-        let shared = Shared {
-            config,
-            depth: AtomicUsize::new(0),
-        };
+        let shared = Shared::new(config, 0);
         let (tx, _rx) = mpsc::channel();
         let now = Cell::new(Instant::now());
         let mut waits = Vec::new();
@@ -291,10 +287,10 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
             count, &second, OK,
         ],
         |base| {
-            let shared = Shared {
-                config: Config::parse(include_str!("../config.example.toml")).unwrap(),
-                depth: AtomicUsize::new(0),
-            };
+            let shared = Shared::new(
+                Config::parse(include_str!("../config.example.toml")).unwrap(),
+                0,
+            );
             let (tx, rx) = mpsc::channel();
             let start = Instant::now();
             let now = Cell::new(start);
@@ -319,9 +315,10 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
             deliver(
                 &shared,
                 rx,
-                |text, _markup| {
+                |target, text, _markup| {
+                    assert!(target.is_none());
                     sent.push(text.to_owned());
-                    Ok(())
+                    Ok(DeliveryOutcome::Sent(None))
                 },
                 || now.get(),
                 |_| panic!("unexpected retry"),

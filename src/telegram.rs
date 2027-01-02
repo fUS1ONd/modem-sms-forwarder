@@ -142,6 +142,13 @@ pub enum DeliveryError {
     ResponseLost,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    Sent(Option<i64>),
+    Edited,
+    TargetUnavailable,
+}
+
 impl DeliveryError {
     pub fn code(self) -> &'static str {
         match self {
@@ -160,8 +167,10 @@ impl fmt::Display for DeliveryError {
 }
 
 #[derive(Serialize)]
-struct SendMessagePayload<'a> {
+struct MessagePayload<'a> {
     chat_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<i64>,
     text: &'a str,
     link_preview_options: LinkPreviewOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,7 +208,8 @@ struct LinkPreviewOptions {
     is_disabled: bool,
 }
 
-enum SendAttemptError {
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptError {
     MarkupRejected,
     Delivery(DeliveryError),
 }
@@ -208,11 +218,21 @@ enum SendAttemptError {
 struct TelegramResponse {
     ok: bool,
     #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
     error_code: Option<u16>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     parameters: Option<ResponseParameters>,
+}
+
+fn extract_message_id(resp: &TelegramResponse) -> Option<i64> {
+    resp.result
+        .as_ref()
+        .and_then(|v| v.get("message_id"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&id| id > 0)
 }
 
 #[derive(Deserialize)]
@@ -343,38 +363,43 @@ fn is_valid_api_base(raw: &str) -> bool {
             .is_some_and(|u| u.has_host() && u.query().is_none() && u.fragment().is_none())
 }
 
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
 fn is_message_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
-    [
-        "message is too long",
-        "message_too_long",
-        "message text is empty",
-        "message must be non-empty",
-        "message_text_invalid",
-        "can't parse entities",
-        "text must be encoded in utf-8",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    contains_any(
+        &lower,
+        &[
+            "message is too long",
+            "message_too_long",
+            "message text is empty",
+            "message must be non-empty",
+            "message_text_invalid",
+            "can't parse entities",
+            "text must be encoded in utf-8",
+        ],
+    )
 }
 
 fn is_markup_rejection(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
-    if [
-        "can't parse entities",
-        "reply_markup",
-        "reply markup",
-        "inline_keyboard",
-        "inline keyboard",
-        "copy_text",
-        "copy text",
-        "parse_mode",
-        "parse mode",
-        "button_",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-    {
+    if contains_any(
+        &lower,
+        &[
+            "can't parse entities",
+            "reply_markup",
+            "reply markup",
+            "inline_keyboard",
+            "inline keyboard",
+            "copy_text",
+            "copy text",
+            "parse_mode",
+            "parse mode",
+            "button_",
+        ],
+    ) {
         return true;
     }
     lower
@@ -387,22 +412,112 @@ fn is_markup_rejection(description: &str) -> bool {
         })
 }
 
-fn classify_send_attempt(
+fn is_edit_target_unavailable(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "message to edit not found",
+            "message can't be edited",
+            "message cannot be edited",
+            "message_id_invalid",
+            "message_not_editable",
+            "message identifier is not specified",
+            "message_id_empty",
+            "message_edit_time_expired",
+        ],
+    )
+}
+
+fn classify_attempt(
+    is_edit: bool,
     status: u16,
     body: &[u8],
     allow_markup_fallback: bool,
-) -> Result<(), SendAttemptError> {
-    if allow_markup_fallback && status == 400 {
-        let parsed: Option<TelegramResponse> = serde_json::from_slice(body).ok();
-        if let Some(resp) = parsed
-            && !resp.ok
-            && resp.error_code == Some(400)
-            && resp.description.as_deref().is_some_and(is_markup_rejection)
-        {
-            return Err(SendAttemptError::MarkupRejected);
+) -> Result<DeliveryOutcome, AttemptError> {
+    let parsed: Option<TelegramResponse> = serde_json::from_slice(body).ok();
+    if status == 400
+        && let Some(resp) = parsed.as_ref()
+        && !resp.ok
+        && resp.error_code == Some(400)
+        && let Some(desc) = resp.description.as_deref()
+    {
+        let lower = desc.to_ascii_lowercase();
+        // Порядок критичен: ответ "message is not modified" часто содержит "reply markup".
+        if is_edit && contains_any(&lower, &["message is not modified", "message_not_modified"]) {
+            return Ok(DeliveryOutcome::Edited);
         }
+        if is_edit && is_edit_target_unavailable(&lower) {
+            return Ok(DeliveryOutcome::TargetUnavailable);
+        }
+        if allow_markup_fallback && is_markup_rejection(&lower) {
+            return Err(AttemptError::MarkupRejected);
+        }
+        return Err(AttemptError::Delivery(classify_error_payload(
+            400,
+            Some(resp),
+        )));
     }
-    classify_response(status, body).map_err(SendAttemptError::Delivery)
+    match status {
+        200 => match parsed {
+            Some(resp) if resp.ok => Ok(if is_edit {
+                DeliveryOutcome::Edited
+            } else {
+                DeliveryOutcome::Sent(extract_message_id(&resp))
+            }),
+            Some(resp) => Err(AttemptError::Delivery(match resp.error_code {
+                Some(code) => classify_error_payload(code, Some(&resp)),
+                None => DeliveryError::ResponseLost,
+            })),
+            None => Err(AttemptError::Delivery(DeliveryError::ResponseLost)),
+        },
+        201..=299 => Err(AttemptError::Delivery(DeliveryError::ResponseLost)),
+        other => Err(AttemptError::Delivery(classify_error_payload(
+            other,
+            parsed.as_ref(),
+        ))),
+    }
+}
+
+fn build_payload<'a>(
+    chat_id: i64,
+    message_id: Option<i64>,
+    text: &'a str,
+    markup: Option<&'a OutgoingMarkup>,
+) -> (MessagePayload<'a>, bool) {
+    let (entities, mut reply_markup) = build_markup_fields(markup);
+    // В Bot API пропуск reply_markup в editMessageText удаляет клавиатуру; передаём пустую
+    // inline_keyboard явно при обычном edit без кнопок для однозначности контракта,
+    // а на plain-text fallback (markup == None) оба поля опускаются.
+    if message_id.is_some() && markup.is_some() && reply_markup.is_none() {
+        reply_markup = Some(ReplyMarkupPayload {
+            inline_keyboard: Vec::new(),
+        });
+    }
+    let allow_fallback = entities.is_some() || reply_markup.is_some();
+    (
+        MessagePayload {
+            chat_id,
+            message_id,
+            text,
+            link_preview_options: LinkPreviewOptions { is_disabled: true },
+            entities,
+            reply_markup,
+        },
+        allow_fallback,
+    )
+}
+
+fn serialize_payload(
+    payload: &MessagePayload<'_>,
+    allow_markup_fallback: bool,
+) -> Result<String, AttemptError> {
+    serde_json::to_string(payload).map_err(|_| {
+        if allow_markup_fallback {
+            AttemptError::MarkupRejected
+        } else {
+            AttemptError::Delivery(DeliveryError::RequestRejected)
+        }
+    })
 }
 
 fn copy_button_columns(buttons: &[String]) -> usize {
@@ -482,22 +597,6 @@ fn classify_error_payload(code: u16, parsed: Option<&TelegramResponse>) -> Deliv
     }
 }
 
-fn classify_response(status: u16, body: &[u8]) -> Result<(), DeliveryError> {
-    let parsed: Option<TelegramResponse> = serde_json::from_slice(body).ok();
-    match status {
-        200 => match parsed {
-            Some(resp) if resp.ok => Ok(()),
-            Some(resp) => match resp.error_code {
-                Some(code) => Err(classify_error_payload(code, Some(&resp))),
-                None => Err(DeliveryError::ResponseLost),
-            },
-            None => Err(DeliveryError::ResponseLost),
-        },
-        201..=299 => Err(DeliveryError::ResponseLost),
-        other => Err(classify_error_payload(other, parsed.as_ref())),
-    }
-}
-
 pub fn send_test(config: &Telegram, secrets: &Secrets) -> Result<(), DeliveryError> {
     send_test_with(
         config,
@@ -527,12 +626,14 @@ pub fn send_test_with(
         connect_timeout,
         request_timeout,
     )?
-    .send_with_markup(&text, Some(&markup))
+    .deliver(None, &text, Some(&markup))
+    .map(|_| ())
 }
 
 pub(crate) struct Client {
     agent: Agent,
-    url: String,
+    send_url: String,
+    edit_url: String,
     sent: Arc<AtomicBool>,
     chat_id: i64,
 }
@@ -585,67 +686,63 @@ impl Client {
         };
         let agent = Agent::with_parts(agent_config, connector, resolver);
 
-        let url = format!(
-            "{api_base}/bot{}/sendMessage",
-            secrets.telegram_bot_token.expose()
-        );
+        let token = secrets.telegram_bot_token.expose();
+        let send_url = format!("{api_base}/bot{token}/sendMessage");
+        let edit_url = format!("{api_base}/bot{token}/editMessageText");
         Ok(Self {
             agent,
-            url,
+            send_url,
+            edit_url,
             sent,
             chat_id: config.chat_id,
         })
     }
 
-    pub fn send_with_markup(
+    pub(crate) fn deliver(
         &mut self,
+        message_id: Option<i64>,
         text: &str,
         markup: Option<&OutgoingMarkup>,
-    ) -> Result<(), DeliveryError> {
-        match self.send_once(text, markup) {
-            Ok(()) => Ok(()),
-            Err(SendAttemptError::MarkupRejected) => {
-                // Единственный переход к обычному тексту без entities и reply_markup.
-                match self.send_once(text, None) {
-                    Ok(()) => Ok(()),
-                    Err(SendAttemptError::Delivery(err)) => Err(err),
-                    Err(SendAttemptError::MarkupRejected) => Err(DeliveryError::RequestRejected),
-                }
-            }
-            Err(SendAttemptError::Delivery(err)) => Err(err),
+    ) -> Result<DeliveryOutcome, DeliveryError> {
+        match self.deliver_once(message_id, text, markup) {
+            Ok(outcome) => Ok(outcome),
+            // Единственный переход к обычному тексту без entities и reply_markup.
+            Err(AttemptError::MarkupRejected) => match self.deliver_once(message_id, text, None) {
+                Ok(outcome) => Ok(outcome),
+                Err(AttemptError::Delivery(err)) => Err(err),
+                Err(AttemptError::MarkupRejected) => Err(DeliveryError::RequestRejected),
+            },
+            Err(AttemptError::Delivery(err)) => Err(err),
         }
     }
 
-    fn send_once(
+    fn deliver_once(
         &mut self,
+        message_id: Option<i64>,
         text: &str,
         markup: Option<&OutgoingMarkup>,
-    ) -> Result<(), SendAttemptError> {
-        self.sent.store(false, Ordering::Release);
-        let (entities, reply_markup) = build_markup_fields(markup);
-        let allow_markup_fallback = entities.is_some() || reply_markup.is_some();
-        let payload = SendMessagePayload {
-            chat_id: self.chat_id,
-            text,
-            link_preview_options: LinkPreviewOptions { is_disabled: true },
-            entities,
-            reply_markup,
+    ) -> Result<DeliveryOutcome, AttemptError> {
+        let (payload, allow_markup_fallback) =
+            build_payload(self.chat_id, message_id, text, markup);
+        let body = serialize_payload(&payload, allow_markup_fallback)?;
+        let url = if message_id.is_some() {
+            &self.edit_url
+        } else {
+            &self.send_url
         };
-        let body = match serde_json::to_string(&payload) {
-            Ok(body) => body,
-            Err(_) if allow_markup_fallback => {
-                return self.send_once(text, None);
-            }
-            Err(_) => return Err(SendAttemptError::Delivery(DeliveryError::RequestRejected)),
-        };
+        let (status, bytes) = self.post_json(url, &body)?;
+        classify_attempt(message_id.is_some(), status, &bytes, allow_markup_fallback)
+    }
 
+    fn post_json(&self, url: &str, body: &str) -> Result<(u16, Vec<u8>), AttemptError> {
+        self.sent.store(false, Ordering::Release);
         let mut response = self
             .agent
-            .post(&self.url)
+            .post(url)
             .header("Content-Type", "application/json")
-            .send(&body)
+            .send(body)
             .map_err(|_| {
-                SendAttemptError::Delivery(if self.sent.load(Ordering::Acquire) {
+                AttemptError::Delivery(if self.sent.load(Ordering::Acquire) {
                     DeliveryError::ResponseLost
                 } else {
                     DeliveryError::ChannelUnavailable
@@ -657,8 +754,8 @@ impl Client {
             .with_config()
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
-            .map_err(|_| SendAttemptError::Delivery(DeliveryError::ResponseLost))?;
-        classify_send_attempt(status, &bytes, allow_markup_fallback)
+            .map_err(|_| AttemptError::Delivery(DeliveryError::ResponseLost))?;
+        Ok((status, bytes))
     }
 }
 
@@ -700,64 +797,238 @@ mod tests {
     }
 
     #[test]
-    fn classifies_http_400_markup_rejection_only_when_fallback_allowed() {
+    fn classifies_send_and_edit_attempts_with_safe_priority() {
         let entity_err =
             br#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
         let copy_err = br#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#;
         let chat_err =
             br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#;
+        let too_long =
+            br#"{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE IS TOO LONG"}"#;
         let missing_desc = br#"{"ok":false,"error_code":400}"#;
+        let rate_limit = br#"{"ok":false,"error_code":429,"parameters":{"retry_after":5}}"#;
+        // Ответ "message is not modified" содержит "reply markup" и не должен уходить в fallback.
+        let not_modified = br#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#;
 
-        assert!(matches!(
-            classify_send_attempt(400, entity_err, true),
-            Err(SendAttemptError::MarkupRejected)
-        ));
-        assert!(matches!(
-            classify_send_attempt(400, copy_err, true),
-            Err(SendAttemptError::MarkupRejected)
-        ));
-        assert!(matches!(
-            classify_send_attempt(400, entity_err, false),
-            Err(SendAttemptError::Delivery(
-                DeliveryError::ChannelUnavailable
-            ))
-        ));
-        assert!(matches!(
-            classify_send_attempt(400, chat_err, true),
-            Err(SendAttemptError::Delivery(
-                DeliveryError::ChannelUnavailable
-            ))
-        ));
-        assert!(matches!(
-            classify_send_attempt(400, missing_desc, true),
-            Err(SendAttemptError::Delivery(DeliveryError::ResponseLost))
-        ));
-        assert!(matches!(
-            classify_send_attempt(200, entity_err, true),
-            Err(SendAttemptError::Delivery(
-                DeliveryError::ChannelUnavailable
-            ))
-        ));
-        assert!(matches!(
-            classify_send_attempt(
-                429,
-                br#"{"ok":false,"error_code":429,"parameters":{"retry_after":5}}"#,
-                true
+        type Case<'a> = (
+            bool,
+            u16,
+            &'a [u8],
+            bool,
+            Result<DeliveryOutcome, AttemptError>,
+        );
+        let cases: &[Case<'_>] = &[
+            (
+                false,
+                200,
+                br#"{"ok":true,"result":{"message_id":42}}"#,
+                true,
+                Ok(DeliveryOutcome::Sent(Some(42))),
             ),
-            Err(SendAttemptError::Delivery(DeliveryError::RateLimited {
-                retry_after: Some(5)
-            }))
-        ));
-        assert!(matches!(
-            classify_send_attempt(502, b"bad gateway", true),
-            Err(SendAttemptError::Delivery(
-                DeliveryError::ChannelUnavailable
-            ))
-        ));
+            (
+                false,
+                200,
+                br#"{"ok":true}"#,
+                true,
+                Ok(DeliveryOutcome::Sent(None)),
+            ),
+            (
+                false,
+                200,
+                br#"{"ok":true,"result":true}"#,
+                true,
+                Ok(DeliveryOutcome::Sent(None)),
+            ),
+            (
+                false,
+                200,
+                br#"{"ok":true,"result":{"message_id":0}}"#,
+                true,
+                Ok(DeliveryOutcome::Sent(None)),
+            ),
+            (
+                false,
+                200,
+                br#"{"ok":true,"result":{"message_id":-5}}"#,
+                true,
+                Ok(DeliveryOutcome::Sent(None)),
+            ),
+            (
+                true,
+                200,
+                br#"{"ok":true,"result":{"message_id":7}}"#,
+                true,
+                Ok(DeliveryOutcome::Edited),
+            ),
+            (
+                true,
+                200,
+                br#"{"ok":true,"result":true}"#,
+                true,
+                Ok(DeliveryOutcome::Edited),
+            ),
+            // M6: not_modified работает при allow_markup_fallback = true и false.
+            (true, 400, not_modified, true, Ok(DeliveryOutcome::Edited)),
+            (true, 400, not_modified, false, Ok(DeliveryOutcome::Edited)),
+            (
+                true,
+                400,
+                br#"{"ok":false,"error_code":400,"description":"MESSAGE_NOT_MODIFIED"}"#,
+                false,
+                Ok(DeliveryOutcome::Edited),
+            ),
+            (
+                false,
+                400,
+                entity_err,
+                true,
+                Err(AttemptError::MarkupRejected),
+            ),
+            (
+                false,
+                400,
+                copy_err,
+                true,
+                Err(AttemptError::MarkupRejected),
+            ),
+            (
+                true,
+                400,
+                entity_err,
+                true,
+                Err(AttemptError::MarkupRejected),
+            ),
+            (true, 400, copy_err, true, Err(AttemptError::MarkupRejected)),
+            (
+                false,
+                400,
+                entity_err,
+                false,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                true,
+                400,
+                entity_err,
+                false,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                false,
+                400,
+                too_long,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::RequestRejected)),
+            ),
+            (
+                true,
+                400,
+                too_long,
+                false,
+                Err(AttemptError::Delivery(DeliveryError::RequestRejected)),
+            ),
+            (
+                false,
+                400,
+                chat_err,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                true,
+                400,
+                chat_err,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                false,
+                400,
+                missing_desc,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ResponseLost)),
+            ),
+            (
+                true,
+                400,
+                missing_desc,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ResponseLost)),
+            ),
+            (
+                false,
+                200,
+                entity_err,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                false,
+                429,
+                rate_limit,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::RateLimited {
+                    retry_after: Some(5),
+                })),
+            ),
+            (
+                true,
+                429,
+                rate_limit,
+                true,
+                Err(AttemptError::Delivery(DeliveryError::RateLimited {
+                    retry_after: Some(5),
+                })),
+            ),
+            (
+                false,
+                502,
+                b"bad gateway",
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+            (
+                true,
+                502,
+                b"bad gateway",
+                true,
+                Err(AttemptError::Delivery(DeliveryError::ChannelUnavailable)),
+            ),
+        ];
+        for &(is_edit, status, body, fallback, ref expected) in cases {
+            assert_eq!(
+                classify_attempt(is_edit, status, body, fallback),
+                *expected,
+                "is_edit={is_edit} status={status} fallback={fallback}"
+            );
+        }
+
+        // M7 и Bug-2: все варианты недоступной цели работают при allow_markup_fallback = true и false.
+        for desc in [
+            "Bad Request: message to edit not found",
+            "Bad Request: message can't be edited",
+            "Bad Request: message cannot be edited",
+            "Bad Request: MESSAGE_ID_INVALID",
+            "Bad Request: MESSAGE_NOT_EDITABLE",
+            "Bad Request: message identifier is not specified",
+            "Bad Request: MESSAGE_ID_EMPTY",
+            "Bad Request: MESSAGE_EDIT_TIME_EXPIRED",
+        ] {
+            let body = format!(r#"{{"ok":false,"error_code":400,"description":"{desc}"}}"#);
+            for fallback in [true, false] {
+                assert_eq!(
+                    classify_attempt(true, 400, body.as_bytes(), fallback),
+                    Ok(DeliveryOutcome::TargetUnavailable),
+                    "{desc} fallback={fallback}"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn fallback_resets_sent_flag_before_second_attempt() {
+    fn assert_fallback_resets_sent_flag(
+        error_desc: &'static str,
+        call: impl FnOnce(&mut Client, &OutgoingMarkup) -> DeliveryError,
+    ) {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::{TcpListener, TcpStream},
@@ -811,7 +1082,8 @@ mod tests {
             }
             let mut body = vec![0u8; content_len];
             reader.read_exact(&mut body).unwrap();
-            let resp_body = r#"{"ok":false,"error_code":400,"description":"Bad Request: ENTITY_BOUNDS_INVALID"}"#;
+            let resp_body =
+                format!(r#"{{"ok":false,"error_code":400,"description":"{error_desc}"}}"#);
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
@@ -879,12 +1151,24 @@ mod tests {
             }],
             copy_buttons: vec!["012345".into()],
         };
-        let err = client
-            .send_with_markup("Код: 012345", Some(&markup))
-            .unwrap_err();
+        let err = call(&mut client, &markup);
         proxy_handle.join().unwrap();
         tg_handle.join().unwrap();
         assert_eq!(err, DeliveryError::ChannelUnavailable);
+    }
+
+    #[test]
+    fn fallback_resets_sent_flag_before_second_attempt() {
+        for (target, desc) in [
+            (None, "Bad Request: ENTITY_BOUNDS_INVALID"),
+            (Some(77), "Bad Request: BUTTON_COPY_TEXT_INVALID"),
+        ] {
+            assert_fallback_resets_sent_flag(desc, |client, markup| {
+                client
+                    .deliver(target, "Код: 012345", Some(markup))
+                    .unwrap_err()
+            });
+        }
     }
 
     #[test]
@@ -923,5 +1207,49 @@ mod tests {
         assert_eq!(kb_three_long.len(), 2);
         assert_eq!(kb_three_long[0].len(), 2);
         assert_eq!(kb_three_long[1].len(), 1);
+    }
+
+    #[test]
+    fn edit_payload_explicitly_clears_reply_markup_except_on_fallback() {
+        let with_entities_only = OutgoingMarkup {
+            entities: vec![TextEntity {
+                kind: EntityKind::Bold,
+                offset: 0,
+                length: 4,
+            }],
+            copy_buttons: Vec::new(),
+        };
+        let (payload_clear, fallback_clear) =
+            build_payload(42, Some(99), "Текст", Some(&with_entities_only));
+        assert!(fallback_clear);
+        let json_clear = serde_json::to_value(payload_clear).unwrap();
+        assert_eq!(json_clear["chat_id"], 42);
+        assert_eq!(json_clear["message_id"], 99);
+        assert_eq!(
+            json_clear["reply_markup"]["inline_keyboard"],
+            serde_json::json!([])
+        );
+
+        let with_buttons = OutgoingMarkup {
+            entities: Vec::new(),
+            copy_buttons: vec!["012345".into()],
+        };
+        let (payload_btn, _) = build_payload(42, Some(99), "012345", Some(&with_buttons));
+        let json_btn = serde_json::to_value(payload_btn).unwrap();
+        assert_eq!(
+            json_btn["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],
+            "012345"
+        );
+
+        let (payload_plain, fallback_plain) = build_payload(42, Some(99), "Текст", None);
+        assert!(!fallback_plain);
+        let json_plain = serde_json::to_value(payload_plain).unwrap();
+        assert!(json_plain.get("entities").is_none());
+        assert!(json_plain.get("reply_markup").is_none());
+
+        let (payload_send, fallback_send) = build_payload(42, None, "Текст", None);
+        assert!(!fallback_send);
+        let json_send = serde_json::to_value(payload_send).unwrap();
+        assert!(json_send.get("message_id").is_none());
     }
 }

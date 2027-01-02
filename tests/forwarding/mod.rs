@@ -970,3 +970,309 @@ fn does_not_strip_markup_on_rate_limit_server_error_unknown_400_or_lost_response
         assert_service_blockquote(&req3);
     }
 }
+
+struct MultipartStand {
+    listener: TcpListener,
+    _dir: tempfile::TempDir,
+    service: Service,
+    proxy_stop: Arc<AtomicBool>,
+    proxy_handle: thread::JoinHandle<Vec<ProxyObservation>>,
+    tg_stop: Arc<AtomicBool>,
+    tg_handle: thread::JoinHandle<Vec<CapturedRequest>>,
+}
+
+impl MultipartStand {
+    fn start(responses: Vec<ServerBehavior>) -> Self {
+        let tls = tls_fixture("api.telegram.org");
+        let (tg_port, tg_stop, tg_handle) = spawn_scripted_telegram(tls.server_config, responses);
+        let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
+            target_port: tg_port,
+            expected_auth: None,
+            reject_auth: false,
+        });
+        let (listener, dir) = workspace(proxy_port, &tls.ca_pem, "Europe/Moscow");
+        let service = Service::start(dir.path());
+        modem(
+            &listener,
+            "session",
+            "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
+        );
+        let stand = Self {
+            listener,
+            _dir: dir,
+            service,
+            proxy_stop,
+            proxy_handle,
+            tg_stop,
+            tg_handle,
+        };
+        stand.poll(false, &[]);
+        assert_eq!(stand.service.event("sync")["records"], 0);
+        stand
+    }
+
+    fn poll(&self, check_latest: bool, rows: &[String]) {
+        if check_latest {
+            modem(&self.listener, "1", &page(&rows[..rows.len().min(1)]));
+        }
+        modem(
+            &self.listener,
+            "count",
+            &format!(
+                "<response><LocalInbox>{}</LocalInbox></response>",
+                rows.len()
+            ),
+        );
+        modem(&self.listener, "50", &page(rows));
+        modem(&self.listener, "status", "<response/>");
+    }
+
+    fn finish(self) -> (Vec<ProxyObservation>, Vec<CapturedRequest>) {
+        self.service.stop();
+        self.proxy_stop.store(true, Ordering::Release);
+        self.tg_stop.store(true, Ordering::Release);
+        (
+            self.proxy_handle.join().unwrap(),
+            self.tg_handle.join().unwrap(),
+        )
+    }
+}
+
+fn multipart_sms(index: u32, sender: &str, text: &str, sms_type: &str) -> String {
+    format!(
+        "<Message><Index>{index}</Index><Phone>MARKER_{sender}</Phone><Smstat>0</Smstat><Content>{text}</Content><Date>2026-03-01 12:00:00</Date><SmsType>{sms_type}</SmsType></Message>"
+    )
+}
+
+#[test]
+fn multipart_sms_updates_single_message_and_recomputes_markup_and_buttons() {
+    let ok = |id| ServerBehavior::Respond {
+        status: 200,
+        body: if id == 777 {
+            r#"{"ok":true,"result":{"message_id":777}}"#
+        } else {
+            r#"{"ok":true,"result":{"message_id":778}}"#
+        },
+    };
+    let stand = MultipartStand::start(vec![ok(777), ok(777), ok(778), ok(778)]);
+    let part1 = format!("{} Ваш код", "а".repeat(59));
+    assert_eq!(part1.chars().count(), 67);
+    let part2 = format!("{part1}: 004281 🚀\nВторая строка https://example.invalid/info");
+    // M1: пробелы вокруг SmsType=2 корректно парсятся и включают watch-окно.
+    let m1 = multipart_sms(401, "shop", &part1, " 2 ");
+    let m2 = multipart_sms(401, "shop", &part2, " 2 ");
+    let drop1 = multipart_sms(402, "shop", "Ваш код: 1234", "2");
+    let drop2 = multipart_sms(402, "shop", "Ваш код: 1234567890123456789", "2");
+
+    for (check_latest, rows, kind) in [
+        (true, vec![m1], "sms"),
+        (false, vec![m2.clone()], "sms_edit"),
+        (false, vec![drop1, m2.clone()], "sms"),
+        (false, vec![drop2, m2], "sms_edit"),
+    ] {
+        stand.poll(check_latest, &rows);
+        assert_eq!(stand.service.event("sync")["new"], 1);
+        let d = stand.service.event("delivery");
+        assert_eq!(
+            (d["type"].as_str(), d["result"].as_str()),
+            (Some(kind), Some("ok"))
+        );
+    }
+
+    let (routes, requests) = stand.finish();
+    assert_eq!((routes.len(), requests.len()), (4, 4));
+    for (req, method) in requests.iter().zip([
+        "sendMessage",
+        "editMessageText",
+        "sendMessage",
+        "editMessageText",
+    ]) {
+        assert_eq!(
+            req.request_line,
+            format!("POST /bot{TEST_TOKEN}/{method} HTTP/1.1")
+        );
+    }
+    let payloads: Vec<Value> = requests
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert!(
+        payloads[0].get("reply_markup").is_none()
+            && recover_utf16_entities(&payloads[0]).is_empty()
+    );
+    assert_eq!(payloads[1]["message_id"], 777);
+    assert_eq!(payloads[1]["chat_id"], TEST_CHAT_ID);
+    assert!(payloads[1]["text"].as_str().unwrap().starts_with(&part2));
+    assert_eq!(payloads[1]["link_preview_options"]["is_disabled"], true);
+    assert!(payloads[1].get("parse_mode").is_none());
+    assert_eq!(recover_utf16_entities(&payloads[1]), ["004281"]);
+    assert_eq!(
+        recover_entities_by_type(&payloads[1], "bold"),
+        ["MARKER_shop"]
+    );
+    assert_eq!(
+        recover_entities_by_type(&payloads[1], "italic"),
+        ["SIM 0012, 01.03 12:00"]
+    );
+    assert_copy_buttons(&payloads[1], &["004281"]);
+
+    assert_copy_buttons(&payloads[2], &["1234"]);
+    assert_eq!(payloads[3]["message_id"], 778);
+    assert!(recover_utf16_entities(&payloads[3]).is_empty());
+    assert_eq!(
+        payloads[3]["reply_markup"]["inline_keyboard"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn multipart_edit_failures_recover_and_never_duplicate_or_block() {
+    let stand = MultipartStand::start(vec![
+        // 1) v1 -> sendMessage (id=801).
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":801}}"#,
+        },
+        // 2-3) v2 -> edit markup fallback -> ok.
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
+        },
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":801}}"#,
+        },
+        // 4-6) v3 -> DropAfterRequest (response_lost) -> retry with markup -> not_modified (ok) + recovery summary.
+        ServerBehavior::DropAfterRequest,
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#,
+        },
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        },
+        // 7) v4 -> message to edit not found -> skipped без повторного sendMessage.
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#,
+        },
+        // 8) Следующая SMS (index=502) доставляется штатно.
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":802}}"#,
+        },
+    ]);
+
+    let v1 = multipart_sms(501, "bank", "Начало сообщения", "2");
+    let v2 = multipart_sms(501, "bank", "Начало сообщения. Код: 012345", "2");
+    let v3 = multipart_sms(501, "bank", "Начало сообщения. Код: 012345. Часть 3", "2");
+    let v4 = multipart_sms(
+        501,
+        "bank",
+        "Начало сообщения. Код: 012345. Часть 3. Хвост",
+        "2",
+    );
+    let next = multipart_sms(502, "bank", "следующая", "1");
+
+    stand.poll(true, &[v1]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    assert_eq!(stand.service.event("delivery")["type"], "sms");
+
+    stand.poll(false, &[v2]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let edit_ok = stand.service.event("delivery");
+    assert_eq!(
+        (edit_ok["type"].as_str(), edit_ok["result"].as_str()),
+        (Some("sms_edit"), Some("ok"))
+    );
+
+    stand.poll(false, &[v3]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let edit_err = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            edit_err["type"].as_str(),
+            edit_err["error"].as_str(),
+            edit_err["attempt"].as_u64()
+        ),
+        (Some("sms_edit"), Some("response_lost"), Some(1))
+    );
+    let edit_rec = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            edit_rec["type"].as_str(),
+            edit_rec["result"].as_str(),
+            edit_rec["attempt"].as_u64()
+        ),
+        (Some("sms_edit"), Some("ok"), Some(2))
+    );
+    assert_eq!(
+        stand.service.next_event_within("recovery", TIMEOUT)["type"],
+        "delivery_summary"
+    );
+
+    stand.poll(false, std::slice::from_ref(&v4));
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let skipped = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            skipped["type"].as_str(),
+            skipped["result"].as_str(),
+            skipped["reason"].as_str(),
+            skipped["queue_depth"].as_u64()
+        ),
+        (
+            Some("sms_edit"),
+            Some("skipped"),
+            Some("edit_target_unavailable"),
+            Some(0)
+        )
+    );
+
+    stand.poll(false, &[next, v4]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let next_ev = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            next_ev["type"].as_str(),
+            next_ev["result"].as_str(),
+            next_ev["queue_depth"].as_u64()
+        ),
+        (Some("sms"), Some("ok"), Some(0))
+    );
+
+    let (_, requests) = stand.finish();
+    assert_eq!(requests.len(), 8);
+    let methods: Vec<&str> = requests
+        .iter()
+        .map(|r| {
+            if r.request_line.contains("/editMessageText ") {
+                "edit"
+            } else {
+                "send"
+            }
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "send", "edit", "edit", "edit", "edit", "send", "edit", "send"
+        ]
+    );
+    let fallback: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(fallback["message_id"], 801);
+    assert!(fallback.get("entities").is_none() && fallback.get("reply_markup").is_none());
+    let retried: Value = serde_json::from_str(&requests[4].body).unwrap();
+    assert_eq!(recover_utf16_entities(&retried), ["012345"]);
+    assert_copy_buttons(&retried, &["012345"]);
+    let summary: Value = serde_json::from_str(&requests[5].body).unwrap();
+    assert_service_blockquote(&summary);
+    let next_body: Value = serde_json::from_str(&requests[7].body).unwrap();
+    assert!(
+        next_body["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("следующая\n\n")
+    );
+}
