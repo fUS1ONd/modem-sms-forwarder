@@ -5,6 +5,7 @@ mod memory;
 mod outage;
 mod secrets;
 mod sms;
+pub mod sms_codes;
 pub mod telegram;
 mod tls;
 pub use secrets::{ProxyCredentials, SecretString, Secrets};

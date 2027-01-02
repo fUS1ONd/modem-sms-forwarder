@@ -31,7 +31,7 @@ fn scenario(responses: &[&str], seconds: &[u64]) -> Vec<(u64, String)> {
                 deliver(
                     &shared,
                     pending,
-                    |text| {
+                    |text, _markup| {
                         sent.push((at, text.to_owned()));
                         Ok(())
                     },
@@ -175,7 +175,7 @@ fn retry_reflects_which_side_recovered_first() {
                 deliver(
                     shared,
                     rx,
-                    |text| {
+                    |text, _markup| {
                         if std::mem::take(&mut first) {
                             assert!(text.contains("Модем не отвечает"));
                             return Err(DeliveryError::ChannelUnavailable);
@@ -319,7 +319,7 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
             deliver(
                 &shared,
                 rx,
-                |text| {
+                |text, _markup| {
                     sent.push(text.to_owned());
                     Ok(())
                 },
