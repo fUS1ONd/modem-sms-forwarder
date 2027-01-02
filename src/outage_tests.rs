@@ -31,10 +31,10 @@ fn scenario(responses: &[&str], seconds: &[u64]) -> Vec<(u64, String)> {
                 deliver(
                     &shared,
                     pending,
-                    |text, _markup| {
+                    &mut tests::send_only(|text, _markup| {
                         sent.push((at, text.to_owned()));
                         Ok(())
-                    },
+                    }),
                     || now.get(),
                     |_| panic!("unexpected retry"),
                 );
@@ -175,7 +175,7 @@ fn retry_reflects_which_side_recovered_first() {
                 deliver(
                     shared,
                     rx,
-                    |text, _markup| {
+                    &mut tests::send_only(|text, _markup| {
                         if std::mem::take(&mut first) {
                             assert!(text.contains("Модем не отвечает"));
                             return Err(DeliveryError::ChannelUnavailable);
@@ -185,7 +185,7 @@ fn retry_reflects_which_side_recovered_first() {
                             release.send(()).unwrap();
                         }
                         Ok(())
-                    },
+                    }),
                     Instant::now,
                     |delay| {
                         assert_eq!(delay, Duration::from_secs(1));
@@ -319,10 +319,10 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
             deliver(
                 &shared,
                 rx,
-                |text, _markup| {
+                &mut tests::send_only(|text, _markup| {
                     sent.push(text.to_owned());
                     Ok(())
-                },
+                }),
                 || now.get(),
                 |_| panic!("unexpected retry"),
             );

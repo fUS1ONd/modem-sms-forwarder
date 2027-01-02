@@ -2,8 +2,8 @@
 
 use crate::{
     Config, Secrets, hilink,
-    sms::{Formatter, Inbox, Notification},
-    telegram::{self, DeliveryError, OutgoingMarkup, service_notice},
+    sms::{Formatter, Inbox, MessageSlot, Notification},
+    telegram::{self, DeliveryError, EditOutcome, MessageId, OutgoingMarkup, service_notice},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -27,19 +27,87 @@ enum Outgoing {
     },
 }
 
+enum AttemptOutcome {
+    Delivered,
+    Skipped(&'static str),
+}
+
+trait TelegramTransport {
+    fn send(
+        &mut self,
+        text: &str,
+        markup: Option<&OutgoingMarkup>,
+    ) -> Result<Option<MessageId>, DeliveryError>;
+
+    fn edit(
+        &mut self,
+        message_id: MessageId,
+        text: &str,
+        markup: Option<&OutgoingMarkup>,
+    ) -> Result<EditOutcome, DeliveryError>;
+}
+
+impl TelegramTransport for telegram::Client {
+    fn send(
+        &mut self,
+        text: &str,
+        markup: Option<&OutgoingMarkup>,
+    ) -> Result<Option<MessageId>, DeliveryError> {
+        self.send_with_markup(text, markup)
+    }
+
+    fn edit(
+        &mut self,
+        message_id: MessageId,
+        text: &str,
+        markup: Option<&OutgoingMarkup>,
+    ) -> Result<EditOutcome, DeliveryError> {
+        self.edit_with_markup(message_id, text, markup)
+    }
+}
+
 impl Outgoing {
     fn attempt(
         &self,
         format: &Formatter,
-        send: &mut impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
-    ) -> Option<(&'static str, Result<(), DeliveryError>)> {
+        transport: &mut impl TelegramTransport,
+    ) -> Option<(&'static str, Result<AttemptOutcome, DeliveryError>)> {
         match self {
-            Self::Sms(item) => Some(("sms", send(&item.text, item.markup.as_ref()))),
-            Self::Notice { kind, text, markup } => Some((kind, send(text, markup.as_ref()))),
+            Self::Sms(item) => {
+                if let Some(message_id) = item.message_slot.as_ref().and_then(MessageSlot::get) {
+                    let result = match transport.edit(message_id, &item.text, item.markup.as_ref())
+                    {
+                        Ok(EditOutcome::Edited) => Ok(AttemptOutcome::Delivered),
+                        Ok(EditOutcome::TargetUnavailable) => {
+                            Ok(AttemptOutcome::Skipped("edit_target_unavailable"))
+                        }
+                        Err(err) => Err(err),
+                    };
+                    Some(("sms_edit", result))
+                } else {
+                    let result = transport
+                        .send(&item.text, item.markup.as_ref())
+                        .map(|maybe_id| {
+                            if let (Some(slot), Some(id)) = (&item.message_slot, maybe_id) {
+                                slot.set(id);
+                            }
+                            AttemptOutcome::Delivered
+                        });
+                    Some(("sms", result))
+                }
+            }
+            Self::Notice { kind, text, markup } => Some((
+                kind,
+                transport
+                    .send(text, markup.as_ref())
+                    .map(|_| AttemptOutcome::Delivered),
+            )),
             Self::Outage(notice) => {
                 let (kind, text, markup) = notice.message(format)?;
-                let result = send(&text, Some(&markup));
-                if matches!(result, Ok(()) | Err(DeliveryError::RequestRejected)) {
+                let result = transport
+                    .send(&text, Some(&markup))
+                    .map(|_| AttemptOutcome::Delivered);
+                if matches!(result, Ok(_) | Err(DeliveryError::RequestRejected)) {
                     notice.finish(kind, result.is_ok());
                 }
                 Some((kind.code(), result))
@@ -95,13 +163,7 @@ pub fn tasks(config: Config, secrets: Secrets) -> (impl FnOnce(), impl FnOnce())
             let Ok(mut client) = telegram::Client::new(&shared.config.telegram, &secrets) else {
                 return;
             };
-            deliver(
-                &shared,
-                rx,
-                |text, markup| client.send_with_markup(text, markup),
-                Instant::now,
-                thread::sleep,
-            )
+            deliver(&shared, rx, &mut client, Instant::now, thread::sleep)
         },
     )
 }
@@ -139,16 +201,21 @@ fn poll(
         let mut scan = hilink::Scan::default();
         let initial = !inbox.initialized;
         let full = initial || start >= full_deadline;
+        let watch = inbox.is_watching_multipart(start);
         let result = (|| {
-            let changed = full || inbox.changed(modem.latest()?.as_ref());
+            let changed = full || watch || inbox.changed(modem.latest()?.as_ref());
             let detected = (wall(), clock());
             let counts = modem.counts()?;
             if !changed {
                 return Ok((counts, None));
             }
-            let boundary = if full { None } else { inbox.latest() };
+            let boundary = if full || watch { None } else { inbox.latest() };
             let page = modem.snapshot(counts.local, &mut scan, boundary)?;
-            let (now, detected) = if full { (wall(), clock()) } else { detected };
+            let (now, detected) = if full || watch {
+                (wall(), clock())
+            } else {
+                detected
+            };
             Ok::<_, hilink::Error>((counts, Some((page, now, detected))))
         })();
         let duration = clock().duration_since(start).as_millis();
@@ -159,18 +226,33 @@ fn poll(
                     full_deadline = config.polling.full_deadline(start);
                 }
                 let records = page.len();
-                let batch = inbox.accept(page, &config.filters, &format, now, detected);
+                let complete_snapshot = full || watch || records == counts.local as usize;
+                let batch = inbox.accept(
+                    page,
+                    complete_snapshot,
+                    &config.filters,
+                    &format,
+                    now,
+                    detected,
+                );
                 shared
                     .depth
                     .fetch_add(batch.pending.len(), Ordering::Relaxed);
-                shared.log(
-                    "info",
-                    json!({
-                        "event": "sync", "initial": initial, "duration_ms": duration,
-                        "result": "ok", "pages": scan.pages, "records": records, "new": batch.new,
-                        "excluded": batch.excluded, "failures": failures
-                    }),
-                );
+                if !full && watch && batch.new == 0 {
+                    shared.log(
+                        "debug",
+                        json!({"event": "poll", "result": "unchanged", "duration_ms": duration}),
+                    );
+                } else {
+                    shared.log(
+                        "info",
+                        json!({
+                            "event": "sync", "initial": initial, "duration_ms": duration,
+                            "result": "ok", "pages": scan.pages, "records": records, "new": batch.new,
+                            "excluded": batch.excluded, "failures": failures
+                        }),
+                    );
+                }
                 failures = 0;
                 last_error = None;
                 for item in batch.pending {
@@ -254,14 +336,14 @@ fn poll(
 
 fn notice(
     shared: &Shared,
-    send: &mut impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
+    transport: &mut impl TelegramTransport,
     sleep: &mut impl FnMut(Duration),
     text: &str,
     markup: Option<&OutgoingMarkup>,
     mut event: Value,
 ) {
     // Сводка и предупреждение об отклонении не открывают новый инцидент, но лимит действует и для следующей SMS.
-    let result = send(text, markup);
+    let result = transport.send(text, markup);
     event["attempt"] = 1.into();
     event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
     if let Err(error) = result {
@@ -283,7 +365,7 @@ fn notice(
 fn deliver(
     shared: &Shared,
     rx: mpsc::Receiver<Outgoing>,
-    mut send: impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
+    transport: &mut impl TelegramTransport,
     clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) {
@@ -302,10 +384,10 @@ fn deliver(
         }
         let mut attempt = 0u32;
         let mut last_failure = None;
-        while let Some((kind, result)) = outgoing.attempt(&format, &mut send) {
+        while let Some((kind, result)) = outgoing.attempt(&format, transport) {
             attempt = attempt.saturating_add(1);
             match result {
-                result @ (Ok(()) | Err(DeliveryError::RequestRejected)) => {
+                result @ (Ok(_) | Err(DeliveryError::RequestRejected)) => {
                     let confirmed = clock();
                     let depth = match &outgoing {
                         Outgoing::Sms(_) => shared.depth.fetch_sub(1, Ordering::Relaxed) - 1,
@@ -313,42 +395,55 @@ fn deliver(
                     };
                     let recovery = outage.take().map(|start| confirmed.duration_since(start));
                     let is_report = matches!(outgoing, Outgoing::Outage(_));
-                    if result.is_ok() {
-                        let mut event = json!({
-                            "event": "delivery", "type": kind, "result": "ok", "attempt": attempt
-                        });
-                        if let Outgoing::Sms(item) = &outgoing {
-                            event["delivery_latency_ms"] =
-                                json!(confirmed.duration_since(item.detected).as_millis());
+                    match result {
+                        Ok(AttemptOutcome::Delivered) => {
+                            let mut event = json!({
+                                "event": "delivery", "type": kind, "result": "ok", "attempt": attempt
+                            });
+                            if let Outgoing::Sms(item) = &outgoing {
+                                event["delivery_latency_ms"] =
+                                    json!(confirmed.duration_since(item.detected).as_millis());
+                            }
+                            drop(outgoing);
+                            shared.log("info", event);
                         }
-                        drop(outgoing);
-                        shared.log("info", event);
-                    } else {
-                        let event = json!({
-                            "event": "delivery", "type": kind, "result": "rejected",
-                            "attempt": attempt, "error": DeliveryError::RequestRejected.code()
-                        });
-                        if let Outgoing::Sms(item) = outgoing {
-                            shared.log("error", event);
-                            rejected.push(item);
-                            let sim_tail = format!("(SIM {})", format.suffix());
-                            let (warning, warning_markup) = service_notice(
-                                "Telegram отклонил SMS",
-                                Some("Прочтите её в ящике модема"),
-                                Some(&sim_tail),
-                            );
-                            notice(
-                                shared,
-                                &mut send,
-                                &mut sleep,
-                                &warning,
-                                Some(&warning_markup),
+                        Ok(AttemptOutcome::Skipped(reason)) => {
+                            drop(outgoing);
+                            shared.log(
+                                "warn",
                                 json!({
-                                    "event":"delivery", "type":"rejection_warning"
+                                    "event": "delivery", "type": kind, "result": "skipped",
+                                    "reason": reason, "attempt": attempt
                                 }),
                             );
-                        } else {
-                            shared.log("warn", event);
+                        }
+                        Err(_) => {
+                            let event = json!({
+                                "event": "delivery", "type": kind, "result": "rejected",
+                                "attempt": attempt, "error": DeliveryError::RequestRejected.code()
+                            });
+                            if let Outgoing::Sms(item) = outgoing {
+                                shared.log("error", event);
+                                rejected.push(item);
+                                let sim_tail = format!("(SIM {})", format.suffix());
+                                let (warning, warning_markup) = service_notice(
+                                    "Telegram отклонил SMS",
+                                    Some("Прочтите её в ящике модема"),
+                                    Some(&sim_tail),
+                                );
+                                notice(
+                                    shared,
+                                    transport,
+                                    &mut sleep,
+                                    &warning,
+                                    Some(&warning_markup),
+                                    json!({
+                                        "event":"delivery", "type":"rejection_warning"
+                                    }),
+                                );
+                            } else {
+                                shared.log("warn", event);
+                            }
                         }
                     }
                     if let Some(duration) = recovery {
@@ -369,7 +464,7 @@ fn deliver(
                             service_notice("Доставка в Telegram восстановлена", None, Some(&tail));
                         notice(
                             shared,
-                            &mut send,
+                            transport,
                             &mut sleep,
                             &summary,
                             Some(&summary_markup),
@@ -416,6 +511,37 @@ mod tests {
     use super::*;
     use crate::hilink::Sms;
 
+    struct SendOnly<F>(F);
+
+    pub(super) fn send_only<F>(f: F) -> impl TelegramTransport
+    where
+        F: FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
+    {
+        SendOnly(f)
+    }
+
+    impl<F> TelegramTransport for SendOnly<F>
+    where
+        F: FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
+    {
+        fn send(
+            &mut self,
+            text: &str,
+            markup: Option<&OutgoingMarkup>,
+        ) -> Result<Option<MessageId>, DeliveryError> {
+            (self.0)(text, markup).map(|()| None)
+        }
+
+        fn edit(
+            &mut self,
+            _message_id: MessageId,
+            _text: &str,
+            _markup: Option<&OutgoingMarkup>,
+        ) -> Result<EditOutcome, DeliveryError> {
+            panic!("неожиданный вызов editMessageText")
+        }
+    }
+
     #[test]
     fn fast_poll_does_not_postpone_full_sync() {
         let mut polling = crate::Polling::default();
@@ -452,7 +578,7 @@ mod tests {
         deliver(
             &shared,
             rx,
-            |text, markup| {
+            &mut send_only(|text, markup| {
                 if text.contains("восстановлена") {
                     assert!(markup.is_some());
                 } else {
@@ -465,7 +591,7 @@ mod tests {
                     3 => Err(DeliveryError::RequestRejected),
                     _ => Ok(()),
                 }
-            },
+            }),
             || now.get(),
             |delay| now.set(now.get() + delay),
         );
@@ -490,11 +616,12 @@ mod tests {
                 content: name.into(),
                 date: String::new(),
                 unread: true,
+                sms_type: None,
             })
             .collect();
         let now = "2026-03-01T10:00:00Z".parse().unwrap();
         let mut batch = inbox
-            .accept(page, &config.filters, &format, now, Instant::now())
+            .accept(page, true, &config.filters, &format, now, Instant::now())
             .pending
             .into_iter();
         let mut shared = Shared {
@@ -515,7 +642,7 @@ mod tests {
         deliver(
             &shared,
             rx,
-            |text, _markup| {
+            &mut send_only(|text, _markup| {
                 let line = if text.contains("восстановлена") {
                     text.lines().last()
                 } else {
@@ -532,7 +659,7 @@ mod tests {
                     10 => Err(DeliveryError::ResponseLost),
                     _ => Ok(()),
                 }
-            },
+            }),
             || clock.get(),
             |delay| {
                 clock.set(clock.get() + delay);
@@ -584,11 +711,18 @@ mod poll_tests {
         )
     }
 
-    fn run(responses: &[&str], depths: &[usize]) -> (Vec<Notification>, Vec<modem::Request>) {
-        let mut observations = Vec::new();
-        let result = modem::simulate(responses, |url| {
+    fn run_poll(
+        fast_interval_secs: u32,
+        full_sync_interval_secs: u32,
+        responses: &[&str],
+        steps: usize,
+        mut on_wait: impl FnMut(Duration, usize),
+    ) -> (Vec<Notification>, Vec<modem::Request>) {
+        let mut observed = 0;
+        modem::simulate(responses, |url| {
             let mut config = Config::parse(include_str!("../config.example.toml")).unwrap();
-            config.polling.fast_interval_secs = 60;
+            config.polling.fast_interval_secs = fast_interval_secs;
+            config.polling.full_sync_interval_secs = full_sync_interval_secs;
             config.monitoring.outage_alert_delay_secs = 300;
             let shared = Shared {
                 config,
@@ -596,6 +730,8 @@ mod poll_tests {
             };
             let (tx, rx) = mpsc::channel();
             let clock = Cell::new(Instant::now());
+            let base_wall: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+            let start = clock.get();
 
             let client = hilink::Client::new(
                 url,
@@ -608,11 +744,12 @@ mod poll_tests {
                 tx,
                 client,
                 || clock.get(),
-                Timestamp::now,
+                || base_wall + clock.get().duration_since(start),
                 |delay| {
-                    observations.push((delay, shared.depth.load(Ordering::Relaxed)));
+                    on_wait(delay, shared.depth.load(Ordering::Relaxed));
+                    observed += 1;
                     clock.set(clock.get() + delay);
-                    observations.len() < depths.len()
+                    observed < steps
                 },
             );
             rx.into_iter()
@@ -623,6 +760,13 @@ mod poll_tests {
                     }
                 })
                 .collect()
+        })
+    }
+
+    fn run(responses: &[&str], depths: &[usize]) -> (Vec<Notification>, Vec<modem::Request>) {
+        let mut observations = Vec::new();
+        let result = run_poll(60, 300, responses, depths.len(), |delay, depth| {
+            observations.push((delay, depth));
         });
         assert_eq!(observations.len(), depths.len());
         for (observed, depth) in observations.into_iter().zip(depths) {
@@ -673,7 +817,7 @@ mod poll_tests {
             deliver(
                 &shared,
                 rx,
-                |text, _markup| {
+                &mut tests::send_only(|text, _markup| {
                     if let Some((body, _)) = text.split_once("\n\n") {
                         messages.push(body.to_owned());
                         if retry && messages.len() == 1 {
@@ -684,7 +828,7 @@ mod poll_tests {
                         assert!(text.contains("восстановлена") && text.contains("Пауза 1 с"));
                     }
                     Ok(())
-                },
+                }),
                 || clock.get(),
                 |delay| clock.set(clock.get() + delay),
             );
@@ -846,6 +990,532 @@ mod poll_tests {
                 assert!(item.text.starts_with(&format!("item-{index}\n\n")));
             }
         }
+    }
+
+    enum FakeReply {
+        Sent(Option<MessageId>),
+        Edited(EditOutcome),
+    }
+
+    struct FakeTransport<F>(F);
+
+    impl<F> TelegramTransport for FakeTransport<F>
+    where
+        F: FnMut(Option<MessageId>, &str) -> Result<FakeReply, DeliveryError>,
+    {
+        fn send(
+            &mut self,
+            text: &str,
+            _markup: Option<&OutgoingMarkup>,
+        ) -> Result<Option<MessageId>, DeliveryError> {
+            match (self.0)(None, text)? {
+                FakeReply::Sent(id) => Ok(id),
+                FakeReply::Edited(_) => panic!("ожидался FakeReply::Sent"),
+            }
+        }
+
+        fn edit(
+            &mut self,
+            message_id: MessageId,
+            text: &str,
+            _markup: Option<&OutgoingMarkup>,
+        ) -> Result<EditOutcome, DeliveryError> {
+            match (self.0)(Some(message_id), text)? {
+                FakeReply::Edited(outcome) => Ok(outcome),
+                FakeReply::Sent(_) => panic!("ожидался FakeReply::Edited"),
+            }
+        }
+    }
+
+    fn fake_transport<F>(f: F) -> impl TelegramTransport
+    where
+        F: FnMut(Option<MessageId>, &str) -> Result<FakeReply, DeliveryError>,
+    {
+        FakeTransport(f)
+    }
+
+    fn sms_typed(index: u32, status: u8, date: &str, content: &str, sms_type: u32) -> String {
+        format!(
+            "<Message><Index>{index}</Index><Phone>example</Phone><Smstat>{status}</Smstat><Date>{date}</Date><Content>{content}</Content><SmsType>{sms_type}</SmsType></Message>"
+        )
+    }
+
+    #[test]
+    fn multipart_poll_and_deliver_edits_single_telegram_message() {
+        let p1 = "а".repeat(67);
+        let p2 = format!("{p1}{}", "б".repeat(67));
+        let p3 = format!("{p2}{}", "в".repeat(67));
+        let p4 = format!("{p3}финал");
+        let empty = page(&[]);
+        let s1 = page(&[sms_typed(10, 0, "2026-03-01 13:00:00", &p1, 2)]);
+        let s2 = page(&[sms_typed(10, 0, "2026-03-01 13:00:00", &p2, 2)]);
+        let single = sms_typed(11, 0, "2026-03-01 13:00:02", "обычная", 1);
+        let s2_under_single = page(&[
+            single.clone(),
+            sms_typed(10, 0, "2026-03-01 13:00:00", &p2, 2),
+        ]);
+        let s3_under_single = page(&[
+            single.clone(),
+            sms_typed(10, 0, "2026-03-01 13:00:00", &p3, 2),
+        ]);
+        let s4_under_single = page(&[single, sms_typed(10, 0, "2026-03-01 13:00:00", &p4, 2)]);
+
+        // На тиках 2..6 действует 5-секундное окно полного снимка без latest(),
+        // поэтому рост нижней записи SmsType=2 под новой SmsType=1 обнаруживается сразу.
+        // На тике 7 (14 с) окно истекло — возврат к ReadCount=1; на тике 8 (16 с)
+        // полная сверка находит позднее продолжение и редактирует исходный message_id.
+        let (items, requests) = run_poll(
+            2,
+            16,
+            &[
+                // Тик 0 (0 с): initial пустой.
+                SESSION,
+                &count(0),
+                &empty,
+                STATUS,
+                // Тик 1 (2 с): пришла 1-я часть SmsType=2.
+                &s1,
+                &count(1),
+                &s1,
+                STATUS,
+                // Тик 2 (4 с): watch активен — сразу sms-count + полный снимок (без ReadCount=1).
+                &count(1),
+                &s2,
+                STATUS,
+                // Тик 3 (6 с): watch активен — поверх пришла обычная SmsType=1.
+                &count(2),
+                &s2_under_single,
+                STATUS,
+                // Тик 4 (8 с): watch активен — нижняя выросла до 3-й части при неизменном верхе.
+                &count(2),
+                &s3_under_single,
+                STATUS,
+                // Тик 5 (10 с): watch активен — без изменений.
+                &count(2),
+                &s3_under_single,
+                STATUS,
+                // Тик 6 (12 с): watch активен — без изменений.
+                &count(2),
+                &s3_under_single,
+                STATUS,
+                // Тик 7 (14 с): watch истёк — возврат к ReadCount=1.
+                &page(&[sms_typed(11, 0, "2026-03-01 13:00:02", "обычная", 1)]),
+                &count(2),
+                STATUS,
+                // Тик 8 (16 с): полная сверка находит позднюю 4-ю часть.
+                &count(2),
+                &s4_under_single,
+                STATUS,
+            ],
+            9,
+            |_, _| {},
+        );
+        assert_eq!(requests.len(), 29);
+        assert!(requests[8].line.contains("sms-count"));
+        assert!(requests[9].body.contains("<ReadCount>50</ReadCount>"));
+        assert!(requests[23].body.contains("<ReadCount>1</ReadCount>"));
+        assert!(requests[26].line.contains("sms-count"));
+        assert!(requests[27].body.contains("<ReadCount>50</ReadCount>"));
+        assert_eq!(items.len(), 5);
+
+        let shared = Shared {
+            config: Config::parse(include_str!("../config.example.toml")).unwrap(),
+            depth: AtomicUsize::new(items.len()),
+        };
+        let (tx, rx) = mpsc::channel();
+        let clock = Cell::new(items.last().unwrap().detected);
+        for item in items {
+            tx.send(Outgoing::Sms(item)).unwrap();
+        }
+        drop(tx);
+        let mut ops = Vec::new();
+        let mut next_id = 101i64;
+        deliver(
+            &shared,
+            rx,
+            &mut fake_transport(|target, text| {
+                let body = text.split_once("\n\n").unwrap().0;
+                if let Some(id) = target {
+                    ops.push(("edit", id.get(), body.chars().count()));
+                    Ok(FakeReply::Edited(EditOutcome::Edited))
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    ops.push(("send", id, body.chars().count()));
+                    Ok(FakeReply::Sent(MessageId::new(id)))
+                }
+            }),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert_eq!(
+            ops,
+            vec![
+                ("send", 101, 67),
+                ("edit", 101, 134),
+                ("send", 102, 7),
+                ("edit", 101, 201),
+                ("edit", 101, 206),
+            ]
+        );
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn multipart_versions_queued_during_outage_send_then_edit_in_order() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        let mut inbox = Inbox::default();
+        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+        let t0 = Instant::now();
+        inbox.accept(vec![], true, &config.filters, &format, now, t0);
+        let p1 = "а".repeat(67);
+        let p2 = format!("{p1}продолжение");
+        let b1 = inbox.accept(
+            vec![hilink::Sms {
+                index: 1,
+                sender: "Sender".into(),
+                date: "2026-03-01 13:00:00".into(),
+                content: p1,
+                unread: true,
+                sms_type: Some(2),
+            }],
+            true,
+            &config.filters,
+            &format,
+            now,
+            t0,
+        );
+        let b2 = inbox.accept(
+            vec![hilink::Sms {
+                index: 1,
+                sender: "Sender".into(),
+                date: "2026-03-01 13:00:00".into(),
+                content: p2,
+                unread: true,
+                sms_type: Some(2),
+            }],
+            true,
+            &config.filters,
+            &format,
+            now + Duration::from_secs(2),
+            t0 + Duration::from_secs(2),
+        );
+        let shared = Shared {
+            config,
+            depth: AtomicUsize::new(2),
+        };
+        let (tx, rx) = mpsc::channel();
+        for item in b1.pending.into_iter().chain(b2.pending) {
+            tx.send(Outgoing::Sms(item)).unwrap();
+        }
+        drop(tx);
+        let clock = Cell::new(t0 + Duration::from_secs(2));
+        let mut ops = Vec::new();
+        let mut sends = 0;
+        deliver(
+            &shared,
+            rx,
+            &mut fake_transport(|target, text| {
+                if let Some(id) = target {
+                    assert!(text.contains("продолжение"));
+                    ops.push(("edit".to_owned(), id.get()));
+                    Ok(FakeReply::Edited(EditOutcome::Edited))
+                } else {
+                    sends += 1;
+                    if sends == 1 {
+                        return Err(DeliveryError::ChannelUnavailable);
+                    }
+                    if text.contains("восстановлена") {
+                        ops.push(("summary".to_owned(), 0));
+                        Ok(FakeReply::Sent(MessageId::new(999)))
+                    } else {
+                        ops.push(("send".to_owned(), 77));
+                        Ok(FakeReply::Sent(MessageId::new(77)))
+                    }
+                }
+            }),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert_eq!(
+            ops,
+            vec![
+                ("send".to_owned(), 77),
+                ("summary".to_owned(), 0),
+                ("edit".to_owned(), 77),
+            ]
+        );
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn edit_response_lost_then_not_modified_and_target_unavailable_do_not_block() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        let mut inbox = Inbox::default();
+        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+        let t0 = Instant::now();
+        inbox.accept(vec![], true, &config.filters, &format, now, t0);
+        let p1 = "а".repeat(67);
+        let p2 = format!("{p1}часть2");
+        let p3 = format!("{p2}часть3");
+        let mut pending = Vec::new();
+        for (i, text) in [p1, p2, p3].into_iter().enumerate() {
+            pending.extend(
+                inbox
+                    .accept(
+                        vec![hilink::Sms {
+                            index: 1,
+                            sender: "Sender".into(),
+                            date: "2026-03-01 13:00:00".into(),
+                            content: text,
+                            unread: true,
+                            sms_type: Some(2),
+                        }],
+                        true,
+                        &config.filters,
+                        &format,
+                        now + Duration::from_secs(i as u64),
+                        t0 + Duration::from_secs(i as u64),
+                    )
+                    .pending,
+            );
+        }
+        pending.extend(
+            inbox
+                .accept(
+                    vec![hilink::Sms {
+                        index: 2,
+                        sender: "Sender".into(),
+                        date: "2026-03-01 13:00:05".into(),
+                        content: "следующая".into(),
+                        unread: true,
+                        sms_type: Some(1),
+                    }],
+                    false,
+                    &config.filters,
+                    &format,
+                    now + Duration::from_secs(5),
+                    t0 + Duration::from_secs(5),
+                )
+                .pending,
+        );
+        let shared = Shared {
+            config,
+            depth: AtomicUsize::new(pending.len()),
+        };
+        let (tx, rx) = mpsc::channel();
+        for item in pending {
+            tx.send(Outgoing::Sms(item)).unwrap();
+        }
+        drop(tx);
+        let clock = Cell::new(t0 + Duration::from_secs(5));
+        let mut edits = 0;
+        let mut sends = Vec::new();
+        deliver(
+            &shared,
+            rx,
+            &mut fake_transport(|target, text| {
+                if let Some(id) = target {
+                    assert_eq!(id.get(), 500);
+                    edits += 1;
+                    let outcome = match edits {
+                        1 => return Err(DeliveryError::ResponseLost),
+                        2 => EditOutcome::Edited,
+                        _ => EditOutcome::TargetUnavailable,
+                    };
+                    Ok(FakeReply::Edited(outcome))
+                } else {
+                    sends.push(text.lines().next().unwrap().to_owned());
+                    Ok(FakeReply::Sent(MessageId::new(500)))
+                }
+            }),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert_eq!(edits, 3);
+        assert_eq!(sends.len(), 3);
+        assert!(sends[1].contains("восстановлена"));
+        assert_eq!(sends[2], "следующая");
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn edit_target_unavailable_closes_active_outage_without_warning() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        let mut inbox = Inbox::default();
+        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+        let t0 = Instant::now();
+        inbox.accept(vec![], true, &config.filters, &format, now, t0);
+        let mut pending = Vec::new();
+        for (i, content) in ["начало", "начало и хвост"].into_iter().enumerate() {
+            pending.extend(
+                inbox
+                    .accept(
+                        vec![hilink::Sms {
+                            index: 1,
+                            sender: "Sender".into(),
+                            date: "2026-03-01 13:00:00".into(),
+                            content: content.into(),
+                            unread: true,
+                            sms_type: Some(2),
+                        }],
+                        true,
+                        &config.filters,
+                        &format,
+                        now + Duration::from_secs(i as u64),
+                        t0 + Duration::from_secs(i as u64),
+                    )
+                    .pending,
+            );
+        }
+        pending.extend(
+            inbox
+                .accept(
+                    vec![hilink::Sms {
+                        index: 2,
+                        sender: "Sender".into(),
+                        date: "2026-03-01 13:00:03".into(),
+                        content: "следующая".into(),
+                        unread: true,
+                        sms_type: Some(1),
+                    }],
+                    false,
+                    &config.filters,
+                    &format,
+                    now + Duration::from_secs(3),
+                    t0 + Duration::from_secs(3),
+                )
+                .pending,
+        );
+        let shared = Shared {
+            config,
+            depth: AtomicUsize::new(pending.len()),
+        };
+        let (tx, rx) = mpsc::channel();
+        for item in pending {
+            tx.send(Outgoing::Sms(item)).unwrap();
+        }
+        drop(tx);
+        let clock = Cell::new(t0 + Duration::from_secs(3));
+        let mut edits = 0;
+        let mut sends = Vec::new();
+        deliver(
+            &shared,
+            rx,
+            &mut fake_transport(|target, text| {
+                if let Some(id) = target {
+                    assert_eq!(id.get(), 601);
+                    edits += 1;
+                    if edits == 1 {
+                        return Err(DeliveryError::ChannelUnavailable);
+                    }
+                    Ok(FakeReply::Edited(EditOutcome::TargetUnavailable))
+                } else {
+                    sends.push(text.lines().next().unwrap().to_owned());
+                    Ok(FakeReply::Sent(MessageId::new(601)))
+                }
+            }),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert_eq!(edits, 2);
+        assert_eq!(sends.len(), 3);
+        assert_eq!(sends[0], "начало");
+        assert!(sends[1].contains("восстановлена"));
+        assert!(!sends.iter().any(|line| line.contains("отклонил SMS")));
+        assert_eq!(sends[2], "следующая");
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn edit_request_rejected_isolates_and_warns_without_blocking() {
+        let config = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        let mut inbox = Inbox::default();
+        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
+        let t0 = Instant::now();
+        inbox.accept(vec![], true, &config.filters, &format, now, t0);
+        let mut pending = Vec::new();
+        for (i, content) in ["начало", "начало и слишком длинный хвост"]
+            .into_iter()
+            .enumerate()
+        {
+            pending.extend(
+                inbox
+                    .accept(
+                        vec![hilink::Sms {
+                            index: 1,
+                            sender: "Sender".into(),
+                            date: "2026-03-01 13:00:00".into(),
+                            content: content.into(),
+                            unread: true,
+                            sms_type: Some(2),
+                        }],
+                        true,
+                        &config.filters,
+                        &format,
+                        now + Duration::from_secs(i as u64),
+                        t0 + Duration::from_secs(i as u64),
+                    )
+                    .pending,
+            );
+        }
+        pending.extend(
+            inbox
+                .accept(
+                    vec![hilink::Sms {
+                        index: 2,
+                        sender: "Sender".into(),
+                        date: "2026-03-01 13:00:03".into(),
+                        content: "следующая".into(),
+                        unread: true,
+                        sms_type: Some(1),
+                    }],
+                    false,
+                    &config.filters,
+                    &format,
+                    now + Duration::from_secs(3),
+                    t0 + Duration::from_secs(3),
+                )
+                .pending,
+        );
+        let shared = Shared {
+            config,
+            depth: AtomicUsize::new(pending.len()),
+        };
+        let (tx, rx) = mpsc::channel();
+        for item in pending {
+            tx.send(Outgoing::Sms(item)).unwrap();
+        }
+        drop(tx);
+        let clock = Cell::new(t0 + Duration::from_secs(3));
+        let mut edits = 0;
+        let mut sends = Vec::new();
+        deliver(
+            &shared,
+            rx,
+            &mut fake_transport(|target, text| {
+                if let Some(id) = target {
+                    assert_eq!(id.get(), 701);
+                    edits += 1;
+                    Err(DeliveryError::RequestRejected)
+                } else {
+                    sends.push(text.lines().next().unwrap().to_owned());
+                    Ok(FakeReply::Sent(MessageId::new(701)))
+                }
+            }),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        assert_eq!(edits, 1);
+        assert_eq!(sends.len(), 3);
+        assert_eq!(sends[0], "начало");
+        assert!(sends[1].contains("Telegram отклонил SMS"));
+        assert_eq!(sends[2], "следующая");
+        assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
     }
 }
 

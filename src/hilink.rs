@@ -71,6 +71,13 @@ pub(crate) struct Sms {
     pub date: String,
     pub content: String,
     pub unread: bool,
+    pub sms_type: Option<u32>,
+}
+
+impl Sms {
+    pub(crate) fn is_multipart(&self) -> bool {
+        self.sms_type == Some(2)
+    }
 }
 
 fn unique<'a, 'i>(root: Node<'a, 'i>, name: &str) -> Result<Option<Node<'a, 'i>>> {
@@ -119,6 +126,10 @@ fn parse_sms(node: Node<'_, '_>) -> Result<Sms> {
             .unwrap_or_default(),
         content: required("Content")?,
         unread: number(node, "Smstat")? == 0,
+        sms_type: unique(node, "SmsType")?
+            .map(raw)
+            .transpose()?
+            .and_then(|s| s.trim().parse().ok()),
     })
 }
 
@@ -449,6 +460,27 @@ mod tests {
         assert_eq!(sms.content, "  & 🚀\n<a> ");
         assert_eq!(sms.date, "");
         assert!(sms.unread);
+        assert_eq!(sms.sms_type, None);
+        for (raw_tag, expected) in [
+            ("<SmsType>2</SmsType>", Some(2)),
+            ("<SmsType>1</SmsType>", Some(1)),
+            ("<SmsType/>", None),
+            ("<SmsType>bad</SmsType>", None),
+        ] {
+            let with_type = xml.replace("</Message>", &format!("{raw_tag}</Message>"));
+            let parsed = parse(&with_type).ok().unwrap().pop().unwrap();
+            assert_eq!(parsed.sms_type, expected, "{raw_tag}");
+        }
+        assert!(
+            parse(&xml.replace(
+                "</Message>",
+                "<SmsType>1</SmsType><SmsType>2</SmsType></Message>"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&xml.replace("</Message>", "<SmsType><x>2</x></SmsType></Message>")).is_err()
+        );
         assert!(
             parse("<response><Count>0</Count><Messages>truncated</Messages></response>").is_err()
         );
