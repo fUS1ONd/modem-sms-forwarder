@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'fUS1ONd/modem-sms-forwarder'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      tag: ${{ steps.verify.outputs.tag }}
+      merge_sha: ${{ steps.verify.outputs.merge_sha }}
+      parent1_sha: ${{ steps.verify.outputs.parent1_sha }}
+      parent2_sha: ${{ steps.verify.outputs.parent2_sha }}
+      sha_tag: ${{ steps.verify.outputs.sha_tag }}
+      image: ${{ steps.verify.outputs.image }}
+      digest: ${{ steps.verify.outputs.digest }}
+      platforms: ${{ steps.verify.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Подготовить ветку main
+        run: git fetch --no-tags origin main:refs/heads/main
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff@2.14.2
+      - name: Проверить релизный тег и зафиксировать digest
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/verify-release-tag.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --main-ref refs/heads/main \
+            --github-repo "${GITHUB_REPOSITORY}" \
+            --section-output release-notes.md \
+            --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 1
+
+  archives:
+    if: github.repository == 'fUS1ONd/modem-sms-forwarder'
+    needs: [verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Собрать и проверить релизные архивы
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.tag }}
+          IMAGE: ${{ needs.verify.outputs.image }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          trap 'docker logout ghcr.io || true' EXIT
+          python3 scripts/build-release-archives.py \
+            --version "$VERSION" \
+            --image "$IMAGE" \
+            --digest "$DIGEST" \
+            --output-dir release-kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-kit
+          path: release-kit
+          retention-days: 1
+
+  publish:
+    if: github.repository == 'fUS1ONd/modem-sms-forwarder'
+    needs: [verify, archives]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-kit
+          path: release-kit
+      - name: Опубликовать версию в GHCR и GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+          PARENT1_SHA: ${{ needs.verify.outputs.parent1_sha }}
+          PARENT2_SHA: ${{ needs.verify.outputs.parent2_sha }}
+          IMAGE: ${{ needs.verify.outputs.image }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/publish-release.py \
+            --tag "$TAG" \
+            --merge-sha "$MERGE_SHA" \
+            --parent1-sha "$PARENT1_SHA" \
+            --parent2-sha "$PARENT2_SHA" \
+            --image "$IMAGE" \
+            --digest "$DIGEST" \
+            --archives-dir release-kit \
+            --release-notes-file release-notes.md \
+            --github-repo "$REPOSITORY" \
+            --lock-file "${RUNNER_TEMP}/publish-release.lock" \
+            --summary-output "$GITHUB_STEP_SUMMARY" \
+            --json-output release-result.json
