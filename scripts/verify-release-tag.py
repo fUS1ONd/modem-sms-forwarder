@@ -24,8 +24,10 @@ SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 SEMVER_TAG_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_40_RE = re.compile(r"^[0-9a-f]{40}$")
-IMAGE_REPO_RE = re.compile(r"^[a-z0-9._-]+(?:/[a-z0-9._-]+)+$")
-WWW_AUTH_PARAM_RE = re.compile(r'([a-zA-Z0-9_-]+)=("([^"]*)"|([^\s,]+))')
+GITHUB_REPO_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+REGISTRY_HOST_RE = re.compile(r"^([a-z0-9.-]+)(?::([0-9]{1,5}))?$")
+REPO_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
+WWW_AUTH_PARAM_AT_RE = re.compile(r'([a-zA-Z0-9_-]+)=("([^"]*)"|([^\s,]+))')
 
 OCI_INDEX_ACCEPT = (
     "application/vnd.oci.image.index.v1+json, "
@@ -33,6 +35,7 @@ OCI_INDEX_ACCEPT = (
 )
 REQUIRED_PLATFORMS = ("linux/amd64", "linux/arm64")
 DEFAULT_TIMEOUT_SECONDS = 30
+SUBPROCESS_TIMEOUT_SECONDS = 60
 MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
 
 
@@ -96,9 +99,26 @@ def validate_base_url(raw_url: str, stage: str, label: str) -> str:
     return raw_url.rstrip("/")
 
 
-def extract_image_repo(image: str) -> str:
+def validate_github_repo(github_repo: str) -> str:
+    cleaned = github_repo.strip()
+    match = GITHUB_REPO_RE.fullmatch(cleaned)
+    if not match:
+        raise VerificationError("CI", "Некорректный формат --github-repo: ожидается owner/repo")
+    owner, repo = match.group(1), match.group(2)
+    if owner in (".", "..") or repo in (".", ".."):
+        raise VerificationError("CI", "Некорректные сегменты в --github-repo")
+    return cleaned
+
+
+def normalize_image_and_repo(image: str) -> tuple[str, str]:
     cleaned = image.strip()
-    if not cleaned or "@" in cleaned or "://" in cleaned:
+    if (
+        not cleaned
+        or "@" in cleaned
+        or "://" in cleaned
+        or "`" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
         raise VerificationError("образ GHCR", "Некорректный формат имени образа")
     parts = cleaned.split("/", 1)
     if len(parts) != 2:
@@ -106,20 +126,50 @@ def extract_image_repo(image: str) -> str:
     first, rest = parts
     if ":" in rest:
         raise VerificationError("образ GHCR", "Имя образа не должно содержать тег")
-    repo_path = rest if ("." in first or ":" in first or first == "localhost") else cleaned
-    repo_path = repo_path.lower()
-    if not IMAGE_REPO_RE.fullmatch(repo_path):
-        raise VerificationError("образ GHCR", "Некорректный путь репозитория в имени образа")
+
+    if "." in first or ":" in first or first.lower() == "localhost":
+        host_lower = first.lower()
+        host_match = REGISTRY_HOST_RE.fullmatch(host_lower)
+        if not host_match:
+            raise VerificationError("образ GHCR", "Некорректный хост реестра в имени образа")
+        hostname, port_str = host_match.group(1), host_match.group(2)
+        if ".." in hostname or hostname.startswith((".", "-")) or hostname.endswith((".", "-")):
+            raise VerificationError("образ GHCR", "Некорректный хост реестра в имени образа")
+        if port_str is not None:
+            port_num = int(port_str)
+            if not (1 <= port_num <= 65535):
+                raise VerificationError("образ GHCR", "Некорректный порт реестра в имени образа")
+        repo_path = rest.lower()
+        normalized_image = f"{host_lower}/{repo_path}"
+    else:
+        repo_path = cleaned.lower()
+        normalized_image = repo_path
+
+    segments = repo_path.split("/")
+    if len(segments) < 2:
+        raise VerificationError("образ GHCR", "Имя образа должно содержать путь репозитория")
+    for seg in segments:
+        if seg in ("", ".", "..") or not REPO_SEGMENT_RE.fullmatch(seg):
+            raise VerificationError("образ GHCR", "Некорректный путь репозитория в имени образа")
+    return normalized_image, repo_path
+
+
+def extract_image_repo(image: str) -> str:
+    _, repo_path = normalize_image_and_repo(image)
     return repo_path
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        env=clean_subprocess_env(),
-        text=True,
-        capture_output=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            env=clean_subprocess_env(),
+            text=True,
+            capture_output=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise VerificationError("Git", f"Команда git {args[0]} превысила таймаут") from exc
     if check and proc.returncode != 0:
         raise VerificationError("Git", f"Команда git {args[0]} завершилась с кодом {proc.returncode}")
     return proc
@@ -148,9 +198,13 @@ def check_git_topology(repo: Path, tag: str, main_ref: str) -> GitReleaseInfo:
         raise VerificationError("Git", f"Ветка или ссылка {main_ref} не найдена")
     main_sha = main_proc.stdout.strip()
 
-    anc_merge = run_git(repo, "merge-base", "--is-ancestor", merge_sha, main_sha, check=False)
-    if anc_merge.returncode != 0:
-        raise VerificationError("Git", f"Коммит тега {tag} не принадлежит истории {main_ref}")
+    first_parent_out = run_git(repo, "rev-list", "--first-parent", main_sha).stdout
+    first_parent_commits = {line.strip() for line in first_parent_out.splitlines() if line.strip()}
+    if merge_sha not in first_parent_commits:
+        raise VerificationError(
+            "Git",
+            f"Коммит тега {tag} не принадлежит линии --first-parent истории {main_ref}",
+        )
 
     parents_out = run_git(repo, "rev-list", "--parents", "-n", "1", merge_sha).stdout.strip()
     parts = parents_out.split()
@@ -164,10 +218,6 @@ def check_git_topology(repo: Path, tag: str, main_ref: str) -> GitReleaseInfo:
         raise VerificationError("Git", "Не удалось получить полные SHA родителей merge-коммита")
     if parent1_sha == parent2_sha:
         raise VerificationError("Git", "Родители merge-коммита не должны совпадать")
-
-    anc_p1 = run_git(repo, "merge-base", "--is-ancestor", parent1_sha, main_sha, check=False)
-    if anc_p1.returncode != 0:
-        raise VerificationError("Git", f"Первый родитель merge-коммита не принадлежит истории {main_ref}")
 
     merge_tree = run_git(repo, "rev-parse", f"{merge_sha}^{{tree}}").stdout.strip()
     parent2_tree = run_git(repo, "rev-parse", f"{parent2_sha}^{{tree}}").stdout.strip()
@@ -236,22 +286,30 @@ def check_and_extract_changelog(repo: Path, merge_sha: str, tag: str, repo_url: 
             if repo_url:
                 common_args.extend(["--repo-url", repo_url])
 
-            check_proc = subprocess.run(
-                [*common_args, "--check", "--output", str(changelog_path)],
-                env=clean_subprocess_env(),
-                text=True,
-                capture_output=True,
-            )
+            try:
+                check_proc = subprocess.run(
+                    [*common_args, "--check", "--output", str(changelog_path)],
+                    env=clean_subprocess_env(),
+                    text=True,
+                    capture_output=True,
+                    timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise VerificationError("CHANGELOG", "Проверка CHANGELOG.md превысила таймаут") from exc
             if check_proc.returncode != 0:
                 detail = check_proc.stderr.strip() or "расхождение с историей Git"
                 raise VerificationError("CHANGELOG", f"CHANGELOG.md не актуален на коммите тега: {detail}")
 
-            section_proc = subprocess.run(
-                [*common_args, "--section", tag],
-                env=clean_subprocess_env(),
-                text=True,
-                capture_output=True,
-            )
+            try:
+                section_proc = subprocess.run(
+                    [*common_args, "--section", tag],
+                    env=clean_subprocess_env(),
+                    text=True,
+                    capture_output=True,
+                    timeout=SUBPROCESS_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise VerificationError("CHANGELOG", "Извлечение раздела CHANGELOG.md превысило таймаут") from exc
             if section_proc.returncode != 0:
                 detail = section_proc.stderr.strip() or f"не удалось извлечь раздел {tag}"
                 raise VerificationError("CHANGELOG", f"Не удалось извлечь раздел версии из CHANGELOG.md: {detail}")
@@ -276,12 +334,19 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        new_parsed = urllib.parse.urlparse(newurl)
+        if new_parsed.scheme.lower() not in ("http", "https") or not new_parsed.netloc:
+            raise VerificationError("HTTP", "Запрещённое перенаправление на некорректный URL")
+        if new_parsed.username is not None or new_parsed.password is not None:
+            raise VerificationError("HTTP", "Запрещённое перенаправление на URL с учётными данными")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected is None:
             return None
         old_parsed = urllib.parse.urlparse(req.full_url)
-        new_parsed = urllib.parse.urlparse(newurl)
-        if (old_parsed.scheme, old_parsed.netloc) != (new_parsed.scheme, new_parsed.netloc):
+        if (old_parsed.scheme.lower(), old_parsed.netloc.lower()) != (
+            new_parsed.scheme.lower(),
+            new_parsed.netloc.lower(),
+        ):
             for key in list(redirected.headers.keys()):
                 if key.lower() == "authorization":
                     del redirected.headers[key]
@@ -317,7 +382,9 @@ def http_get(
             return status, resp_headers, body
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return exc.code, resp_headers, b""
+        code = exc.code
+        exc.close()
+        return code, resp_headers, b""
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         safe_reason = sanitize_text(str(exc), secrets)
         raise VerificationError(stage, f"Сетевая ошибка при обращении к сервису: {safe_reason}") from exc
@@ -327,11 +394,29 @@ def parse_bearer_challenge(header_value: str) -> tuple[str, dict[str, str]]:
     stripped = header_value.strip()
     if not stripped.lower().startswith("bearer "):
         raise VerificationError("образ GHCR", "Сервер вернул неподдерживаемую схему аутентификации")
+    tail = stripped[7:]
+    pos = 0
+    length = len(tail)
     params: dict[str, str] = {}
-    for match in WWW_AUTH_PARAM_RE.finditer(stripped[7:]):
+    while pos < length:
+        while pos < length and tail[pos] in " \t":
+            pos += 1
+        if pos >= length:
+            break
+        match = WWW_AUTH_PARAM_AT_RE.match(tail, pos)
+        if match is None:
+            # Граница следующей схемы аутентификации RFC 7235 (например, ", Basic realm=...").
+            break
         key = match.group(1).lower()
         value = match.group(3) if match.group(3) is not None else match.group(4)
         params[key] = value
+        pos = match.end()
+        while pos < length and tail[pos] in " \t":
+            pos += 1
+        if pos < length and tail[pos] == ",":
+            pos += 1
+            continue
+        break
     realm = params.pop("realm", "")
     if not realm:
         raise VerificationError("образ GHCR", "В заголовке WWW-Authenticate отсутствует параметр realm")
@@ -343,8 +428,16 @@ def exchange_registry_token(
     www_auth: str,
     auth_token: str | None,
     secrets: list[str],
+    *,
+    ghcr_scheme: str = "https",
 ) -> str:
     realm, params = parse_bearer_challenge(www_auth)
+    realm_scheme = urllib.parse.urlparse(realm).scheme.lower()
+    if ghcr_scheme.lower() == "https" and realm_scheme != "https":
+        raise VerificationError(
+            "образ GHCR",
+            "Запрещён переход с https на http при обмене токена GHCR",
+        )
     query_items = [(k, v) for k, v in params.items() if k in ("service", "scope") and v]
     token_url = realm
     if query_items:
@@ -381,8 +474,9 @@ def fetch_and_verify_ghcr_index(
     if sha_tag == "dev" or not re.fullmatch(r"sha-[0-9a-f]{7}", sha_tag):
         raise VerificationError("образ GHCR", "Запрещён запрос образа по тегу, отличному от sha-<7>")
 
-    image_repo = extract_image_repo(image)
+    normalized_image, image_repo = normalize_image_and_repo(image)
     base_url = validate_base_url(ghcr_url, "образ GHCR", "GHCR")
+    ghcr_scheme = urllib.parse.urlparse(base_url).scheme.lower()
     manifest_url = f"{base_url}/v2/{image_repo}/manifests/{sha_tag}"
     headers = {"Accept": OCI_INDEX_ACCEPT}
 
@@ -391,7 +485,12 @@ def fetch_and_verify_ghcr_index(
         www_auth = resp_headers.get("www-authenticate", "")
         if not www_auth:
             raise VerificationError("образ GHCR", "GHCR вернул HTTP 401 без заголовка WWW-Authenticate")
-        registry_token = exchange_registry_token(www_auth, auth_token, secrets)
+        registry_token = exchange_registry_token(
+            www_auth,
+            auth_token,
+            secrets,
+            ghcr_scheme=ghcr_scheme,
+        )
         secrets.append(registry_token)
         headers = {"Accept": OCI_INDEX_ACCEPT, "Authorization": f"Bearer {registry_token}"}
         status, resp_headers, body = http_get(manifest_url, headers, stage="образ GHCR", secrets=secrets)
@@ -423,7 +522,7 @@ def fetch_and_verify_ghcr_index(
     if not isinstance(manifests, list) or not manifests:
         raise VerificationError("образ GHCR", "В OCI-индексе отсутствует непустой список manifests")
 
-    found_platforms: set[str] = set()
+    platform_digests: dict[str, str] = {}
     for entry in manifests:
         if not isinstance(entry, dict):
             continue
@@ -445,9 +544,15 @@ def fetch_and_verify_ghcr_index(
                 "образ GHCR",
                 f"Некорректный digest у платформы {os_name}/{arch} в OCI-индексе",
             )
-        found_platforms.add(f"{os_name}/{arch}")
+        plat_key = f"{os_name}/{arch}"
+        if plat_key in platform_digests and platform_digests[plat_key] != entry_digest:
+            raise VerificationError(
+                "образ GHCR",
+                f"В OCI-индексе {sha_tag} найдены конфликтующие digest для платформы {plat_key}",
+            )
+        platform_digests[plat_key] = entry_digest
 
-    missing_platforms = [p for p in REQUIRED_PLATFORMS if p not in found_platforms]
+    missing_platforms = [p for p in REQUIRED_PLATFORMS if p not in platform_digests]
     if missing_platforms:
         raise VerificationError(
             "образ GHCR",
@@ -455,10 +560,10 @@ def fetch_and_verify_ghcr_index(
         )
 
     return RegistryImageInfo(
-        image=image,
+        image=normalized_image,
         sha_tag=sha_tag,
         digest=computed_digest,
-        platforms=sorted(found_platforms),
+        platforms=sorted(platform_digests),
     )
 
 
@@ -468,17 +573,66 @@ def match_required_job(job_name: str, required: str) -> bool:
     return job_name == required or job_name.startswith(f"{required} (") or job_name.startswith(f"{required} ")
 
 
-def extract_ci_digests(log_text: str, image: str) -> list[str]:
-    patterns = (
-        re.compile(rf"Индекс\s+{re.escape(image)}@(sha256:[0-9a-f]{{64}})"),
-        re.compile(r"\bdigest=(sha256:[0-9a-f]{64})"),
-        re.compile(rf"{re.escape(image)}@(sha256:[0-9a-f]{{64}})"),
+def extract_ci_digests(
+    log_text: str,
+    image: str,
+    sha_tag: str | None = None,
+) -> list[str]:
+    normalized_image, image_repo = normalize_image_and_repo(image)
+    escaped_image = re.escape(normalized_image)
+
+    # 1. Явные ссылки с именем образа приоритетнее любых общих маркеров.
+    explicit_patterns = (
+        re.compile(rf"Индекс\s+{escaped_image}@(sha256:[0-9a-f]{{64}})", re.IGNORECASE),
+        re.compile(rf"{escaped_image}@(sha256:[0-9a-f]{{64}})", re.IGNORECASE),
     )
-    for pattern in patterns:
-        matches = pattern.findall(log_text)
+    for pattern in explicit_patterns:
+        matches = [m.lower() for m in pattern.findall(log_text)]
         if matches:
             return matches
-    return []
+
+    # 2. Реальный формат docker pull из ci.yml строго внутри блока sha_tag.
+    if sha_tag:
+        pull_start_re = re.compile(
+            rf"(?:^|\s){re.escape(sha_tag)}:\s+Pulling from {re.escape(image_repo)}(?:\s|$)",
+            re.IGNORECASE,
+        )
+        other_pull_re = re.compile(r"(?:^|\s)[^\s:]+:\s+Pulling from\s+", re.IGNORECASE)
+        status_target_re = re.compile(
+            rf"(?:^|\s)Status:.*\bfor\s+{escaped_image}:{re.escape(sha_tag)}(?:\s|$)",
+            re.IGNORECASE,
+        )
+        status_any_re = re.compile(r"(?:^|\s)Status:", re.IGNORECASE)
+        digest_line_re = re.compile(r"(?:^|\s)Digest:\s+(sha256:[0-9a-f]{64})(?:\s|$)", re.IGNORECASE)
+
+        in_block = False
+        block_digests: list[str] = []
+        collected: list[str] = []
+        for line in log_text.splitlines():
+            if pull_start_re.search(line):
+                in_block = True
+                block_digests = []
+                continue
+            if not in_block:
+                continue
+            if status_target_re.search(line):
+                collected.extend(block_digests)
+                in_block = False
+                block_digests = []
+                continue
+            if status_any_re.search(line) or other_pull_re.search(line):
+                in_block = False
+                block_digests = []
+                continue
+            digest_match = digest_line_re.search(line)
+            if digest_match:
+                block_digests.append(digest_match.group(1).lower())
+        if collected:
+            return collected
+
+    # 3. Резервный общий маркер digest=...
+    fallback_re = re.compile(r"\bdigest=(sha256:[0-9a-f]{64})", re.IGNORECASE)
+    return [m.lower() for m in fallback_re.findall(log_text)]
 
 
 def verify_ci_publication(
@@ -490,7 +644,10 @@ def verify_ci_publication(
     expected_digest: str,
     auth_token: str | None,
     secrets: list[str],
+    *,
+    sha_tag: str | None = None,
 ) -> int:
+    validated_repo = validate_github_repo(github_repo)
     base_url = validate_base_url(github_api_url, "CI", "GitHub API")
     headers = {
         "Accept": "application/vnd.github+json",
@@ -503,7 +660,7 @@ def verify_ci_publication(
     runs_query = urllib.parse.urlencode(
         {"head_sha": parent2_sha, "event": "push", "per_page": "100"}
     )
-    runs_url = f"{base_url}/repos/{github_repo}/actions/runs?{runs_query}"
+    runs_url = f"{base_url}/repos/{validated_repo}/actions/runs?{runs_query}"
     status, _, body = http_get(runs_url, headers, stage="CI", secrets=secrets)
     if status != 200:
         raise VerificationError("CI", f"Не удалось получить список прогонов CI из GitHub API (HTTP {status})")
@@ -540,7 +697,7 @@ def verify_ci_publication(
 
     for run in candidates:
         run_id = int(run["id"])
-        jobs_url = f"{base_url}/repos/{github_repo}/actions/runs/{run_id}/jobs?per_page=100"
+        jobs_url = f"{base_url}/repos/{validated_repo}/actions/runs/{run_id}/jobs?per_page=100"
         status, _, jobs_body = http_get(jobs_url, headers, stage="CI", secrets=secrets)
         if status != 200:
             last_error = f"Не удалось получить задания прогона CI {run_id} (HTTP {status})"
@@ -555,17 +712,16 @@ def verify_ci_publication(
             last_error = f"В ответе GitHub API для прогона CI {run_id} отсутствует список jobs"
             continue
 
-        matched_jobs: dict[str, dict[str, Any]] = {}
+        matched_jobs: dict[str, list[dict[str, Any]]] = {req_name: [] for req_name in required_jobs}
         for req_name in required_jobs:
             for job in jobs:
                 if not isinstance(job, dict):
                     continue
                 name = job.get("name")
                 if isinstance(name, str) and match_required_job(name, req_name):
-                    matched_jobs[req_name] = job
-                    break
+                    matched_jobs[req_name].append(job)
 
-        missing = [name for name in required_jobs if name not in matched_jobs]
+        missing = [name for name in required_jobs if not matched_jobs[name]]
         if missing:
             last_error = f"В прогоне CI {run_id} отсутствуют задания: {', '.join(missing)}"
             continue
@@ -573,31 +729,41 @@ def verify_ci_publication(
         failed = [
             name
             for name in required_jobs
-            if matched_jobs[name].get("status") != "completed"
-            or matched_jobs[name].get("conclusion") != "success"
+            if any(
+                job.get("status") != "completed" or job.get("conclusion") != "success"
+                for job in matched_jobs[name]
+            )
         ]
         if failed:
             last_error = f"В прогоне CI {run_id} не завершены успешно задания: {', '.join(failed)}"
             continue
 
-        publish_job_id = matched_jobs["publish"].get("id")
-        if not isinstance(publish_job_id, int):
+        publish_jobs = matched_jobs["publish"]
+        publish_ids = [job.get("id") for job in publish_jobs]
+        if any(not isinstance(job_id, int) for job_id in publish_ids):
             last_error = f"В прогоне CI {run_id} отсутствует идентификатор задания publish"
             continue
 
-        logs_url = f"{base_url}/repos/{github_repo}/actions/jobs/{publish_job_id}/logs"
-        status, _, logs_body = http_get(logs_url, headers, stage="CI", secrets=secrets)
-        if status != 200:
-            last_error = f"Не удалось получить логи задания publish прогона CI {run_id} (HTTP {status})"
+        all_ci_digests: list[str] = []
+        fetch_logs_error: str | None = None
+        for job_id in publish_ids:
+            logs_url = f"{base_url}/repos/{validated_repo}/actions/jobs/{job_id}/logs"
+            status, _, logs_body = http_get(logs_url, headers, stage="CI", secrets=secrets)
+            if status != 200:
+                fetch_logs_error = f"Не удалось получить логи задания publish прогона CI {run_id} (HTTP {status})"
+                break
+            log_text = logs_body.decode("utf-8", errors="replace")
+            job_digests = extract_ci_digests(log_text, image, sha_tag=sha_tag)
+            if not job_digests:
+                fetch_logs_error = f"В логах задания publish прогона CI {run_id} не найден digest опубликованного индекса"
+                break
+            all_ci_digests.extend(job_digests)
+
+        if fetch_logs_error is not None:
+            last_error = fetch_logs_error
             continue
 
-        log_text = logs_body.decode("utf-8", errors="replace")
-        ci_digests = extract_ci_digests(log_text, image)
-        if not ci_digests:
-            last_error = f"В логах задания publish прогона CI {run_id} не найден digest опубликованного индекса"
-            continue
-
-        unique_digests = set(ci_digests)
+        unique_digests = set(all_ci_digests)
         if unique_digests != {expected_digest}:
             last_error = (
                 f"Подтверждённый CI digest в прогоне {run_id} не совпадает с digest индекса в GHCR"
@@ -609,11 +775,19 @@ def verify_ci_publication(
     raise VerificationError("CI", last_error)
 
 
+def md_inline(value: object) -> str:
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("`", "'")
+    return text.strip()
+
+
 def write_text_file(path: Path, content: str, *, append: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "a" if append else "w"
-    with path.open(mode, encoding="utf-8") as handle:
-        handle.write(content)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a" if append else "w"
+        with path.open(mode, encoding="utf-8") as handle:
+            handle.write(content)
+    except OSError as exc:
+        raise VerificationError("вывод", f"Не удалось записать файл вывода {path.name}") from exc
 
 
 def write_github_output(path: Path, values: dict[str, str]) -> None:
@@ -630,25 +804,25 @@ def write_github_output(path: Path, values: dict[str, str]) -> None:
 def format_success_summary(result: dict[str, Any]) -> str:
     platforms = ", ".join(result["platforms"])
     return (
-        f"### Проверка релизного тега `{result['tag']}`\n\n"
-        f"- Версия: `{result['version']}`\n"
-        f"- Тег: `{result['tag']}`\n"
-        f"- Коммит слияния: `{result['merge_sha']}`\n"
-        f"- Первый родитель (main): `{result['parent1_sha']}`\n"
-        f"- Второй родитель (dev): `{result['parent2_sha']}`\n"
-        f"- Тег проверенного образа: `{result['sha_tag']}`\n"
-        f"- Образ: `{result['image']}`\n"
-        f"- Digest индекса: `{result['digest']}`\n"
-        f"- Платформы: `{platforms}`\n"
-        f"- Прогон CI: `{result['ci_run_id']}`\n"
+        f"### Проверка релизного тега `{md_inline(result['tag'])}`\n\n"
+        f"- Версия: `{md_inline(result['version'])}`\n"
+        f"- Тег: `{md_inline(result['tag'])}`\n"
+        f"- Коммит слияния: `{md_inline(result['merge_sha'])}`\n"
+        f"- Первый родитель (main): `{md_inline(result['parent1_sha'])}`\n"
+        f"- Второй родитель (dev): `{md_inline(result['parent2_sha'])}`\n"
+        f"- Тег проверенного образа: `{md_inline(result['sha_tag'])}`\n"
+        f"- Образ: `{md_inline(result['image'])}`\n"
+        f"- Digest индекса: `{md_inline(result['digest'])}`\n"
+        f"- Платформы: `{md_inline(platforms)}`\n"
+        f"- Прогон CI: `{md_inline(result['ci_run_id'])}`\n"
     )
 
 
 def format_failure_summary(tag: str, stage: str, message: str) -> str:
     return (
-        f"### Отказ проверки релизного тега `{tag}`\n\n"
-        f"- Этап: `{stage}`\n"
-        f"- Причина: {message}\n"
+        f"### Отказ проверки релизного тега `{md_inline(tag)}`\n\n"
+        f"- Этап: `{md_inline(stage)}`\n"
+        f"- Причина: {md_inline(message)}\n"
     )
 
 
@@ -713,10 +887,11 @@ def main(argv: list[str]) -> int:
             args.github_repo,
             git_info.parent2_sha,
             args.workflow_path,
-            args.image,
+            image_info.image,
             image_info.digest,
             auth_token,
             secrets,
+            sha_tag=git_info.sha_tag,
         )
 
         result: dict[str, Any] = {
@@ -772,7 +947,7 @@ def main(argv: list[str]) -> int:
                     format_failure_summary(args.tag, exc.stage, safe_msg),
                     append=True,
                 )
-            except OSError:
+            except VerificationError:
                 pass
         print(f"Ошибка [{exc.stage}]: {safe_msg}", file=sys.stderr)
         return 1

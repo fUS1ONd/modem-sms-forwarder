@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -67,7 +68,7 @@ def git(repo: Path, *args: str, ts: int | None = None) -> str:
 
 def run_changelog(repo: Path, *, check: bool = False) -> None:
     cmd = [
-        "python3",
+        sys.executable,
         str(CHANGELOG_SCRIPT),
         "--repo",
         str(repo),
@@ -376,7 +377,7 @@ class VerifyReleaseTagTests(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [
-            "python3",
+            sys.executable,
             str(SCRIPT_PATH),
             "--tag",
             tag,
@@ -505,7 +506,7 @@ class VerifyReleaseTagTests(unittest.TestCase):
         )
         proc = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(SCRIPT_PATH),
                 "--tag",
                 "v0.2.0",
@@ -657,6 +658,131 @@ class VerifyReleaseTagTests(unittest.TestCase):
         combined = proc.stdout + proc.stderr + summary_out.read_text(encoding="utf-8")
         self.assertNotIn(SECRET_TOKEN, combined)
         self.assertNotIn("Authorization", combined)
+
+    def test_merge_commit_not_on_first_parent_main_rejected(self) -> None:
+        # Создаём коммит на боковой ветке, сливаем его в main (тег указывает на внутренний merge-коммит).
+        git(self.repo, "checkout", "main")
+        (self.repo / "main_after.txt").write_text("after\n", encoding="utf-8")
+        git(self.repo, "add", "main_after.txt")
+        git(self.repo, "commit", "-m", "docs: добавить коммит в main", ts=1700002300)
+        new_main_head = git(self.repo, "rev-parse", "HEAD")
+
+        git(self.repo, "checkout", "-b", "wrapper", self.info["parent1_sha"])
+        (self.repo / "wrapper.txt").write_text("wrap\n", encoding="utf-8")
+        git(self.repo, "add", "wrapper.txt")
+        git(self.repo, "commit", "-m", "chore: обёртка на боковой ветке", ts=1700002400)
+        git(self.repo, "merge", "--no-ff", "dev", "-m", "Inner merge dev into wrapper", ts=1700002500)
+        inner_merge = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "tag", "-f", "-a", "v0.2.0", inner_merge, "-m", "Не на first-parent", ts=1700002600)
+
+        git(self.repo, "checkout", "main")
+        git(self.repo, "reset", "--hard", new_main_head)
+        git(self.repo, "merge", "--no-ff", "wrapper", "-m", "Outer merge wrapper into main", ts=1700002700)
+
+        proc = self.run_verifier()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("first-parent", proc.stderr.lower())
+
+    def test_real_docker_pull_log_format_ignores_dev_block(self) -> None:
+        wrong_dev_digest = "sha256:" + "1" * 64
+        sha_tag = self.info["sha_tag"]
+        real_logs = (
+            f"2027-01-01T00:00:00Z dev: Pulling from {IMAGE_REPO}\n"
+            f"2027-01-01T00:00:01Z Digest: {wrong_dev_digest}\n"
+            f"2027-01-01T00:00:02Z Status: Downloaded newer image for {IMAGE_NAME}:dev\n"
+            f"2027-01-01T00:00:03Z {sha_tag}: Pulling from {IMAGE_REPO}\n"
+            f"2027-01-01T00:00:04Z Digest: {self.server.manifest_digest}\n"
+            f"2027-01-01T00:00:05Z Status: Downloaded newer image for {IMAGE_NAME}:{sha_tag}\n"
+        )
+        self.server.configure_valid_ci(
+            self.info["parent2_sha"],
+            self.server.manifest_digest,
+            run_id=3003,
+            log_line="",
+        )
+        self.server.logs_body = real_logs
+
+        proc = self.run_verifier()
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["ci_run_id"], 3003)
+
+    def test_cross_origin_redirect_strips_authorization_in_verifier(self) -> None:
+        received_headers: list[dict[str, str]] = []
+
+        class BlobHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                received_headers.append({k.lower(): v for k, v in self.headers.items()})
+                raw = f"Индекс {IMAGE_NAME}@{self.server_digest}\n".encode("utf-8")  # type: ignore[attr-defined]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        BlobHandler.server_digest = self.server.manifest_digest  # type: ignore[attr-defined]
+        blob_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BlobHandler)
+        blob_port = blob_srv.server_address[1]
+        blob_thread = threading.Thread(target=blob_srv.serve_forever, daemon=True)
+        blob_thread.start()
+
+        orig_do_get = self.server.httpd.RequestHandlerClass.do_GET
+
+        def redirected_do_get(handler: http.server.BaseHTTPRequestHandler) -> None:
+            if urlparse(handler.path).path.endswith("/logs"):
+                handler.send_response(302)
+                handler.send_header("Location", f"http://127.0.0.1:{blob_port}/logs")
+                handler.end_headers()
+                return
+            orig_do_get(handler)
+
+        self.server.httpd.RequestHandlerClass.do_GET = redirected_do_get  # type: ignore[method-assign]
+        try:
+            proc = self.run_verifier(extra_env={"GH_TOKEN": SECRET_TOKEN})
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(len(received_headers), 1)
+            self.assertNotIn("authorization", received_headers[0])
+        finally:
+            self.server.httpd.RequestHandlerClass.do_GET = orig_do_get  # type: ignore[method-assign]
+            blob_srv.shutdown()
+            blob_srv.server_close()
+            blob_thread.join(timeout=5)
+
+    def test_invalid_github_repo_rejected(self) -> None:
+        for bad_repo in ("../evil", "org/..", "only-one-part", "org/repo/extra"):
+            with self.subTest(github_repo=bad_repo):
+                proc = self.run_verifier(extra_args=["--github-repo", bad_repo])
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("github-repo", proc.stderr.lower())
+
+    def test_conflicting_duplicate_platform_digests_rejected(self) -> None:
+        raw, digest = make_oci_index(
+            [
+                ("linux", "amd64", AMD64_DIGEST),
+                ("linux", "amd64", "sha256:" + "d" * 64),
+                ("linux", "arm64", ARM64_DIGEST),
+            ]
+        )
+        self.server.manifest_bytes = raw
+        self.server.manifest_digest = digest
+        self.server.configure_valid_ci(self.info["parent2_sha"], digest)
+
+        proc = self.run_verifier()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("конфликт", proc.stderr.lower())
+
+    def test_failure_summary_escapes_backticks_and_newlines(self) -> None:
+        summary_out = self.root / "bad_tag_summary.md"
+        proc = self.run_verifier(
+            tag="bad`tag\ninjected",
+            extra_args=["--summary-output", str(summary_out)],
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        summary_text = summary_out.read_text(encoding="utf-8")
+        self.assertNotIn("bad`tag", summary_text)
+        self.assertNotIn("bad`tag\ninjected", summary_text)
 
 
 if __name__ == "__main__":
