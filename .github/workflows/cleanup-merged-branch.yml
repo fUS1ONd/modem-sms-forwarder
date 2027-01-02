@@ -1,7 +1,7 @@
 name: Cleanup Merged Branch
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
@@ -22,4 +22,11 @@ jobs:
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          gh api -X DELETE "repos/${REPO}/git/refs/heads/${BRANCH}" || true
+          if ! err=$(gh api -X DELETE "repos/${REPO}/git/refs/heads/${BRANCH}" 2>&1); then
+            if printf '%s' "$err" | grep -qE 'Reference does not exist|HTTP 404'; then
+              echo "Ветка ${BRANCH} уже удалена."
+              exit 0
+            fi
+            printf '%s\n' "$err" >&2
+            exit 1
+          fi
