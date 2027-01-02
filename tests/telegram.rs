@@ -488,8 +488,29 @@ fn sends_neutral_test_message_via_socks5h_domain_with_auth() {
     assert_eq!(body["text"], TEST_MESSAGE);
     assert_eq!(body["link_preview_options"]["is_disabled"], true);
     assert!(body.get("parse_mode").is_none());
-    assert!(body.get("entities").is_none());
     assert!(body.get("reply_markup").is_none());
+    let units: Vec<u16> = TEST_MESSAGE.encode_utf16().collect();
+    let entities: Vec<(&str, String)> = body["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let offset = e["offset"].as_u64().unwrap() as usize;
+            let length = e["length"].as_u64().unwrap() as usize;
+            (
+                e["type"].as_str().unwrap(),
+                String::from_utf16(&units[offset..offset + length]).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entities,
+        vec![
+            ("blockquote", TEST_MESSAGE.to_owned()),
+            ("bold", "Доставка настроена".to_owned()),
+            ("italic", "modem-sms-forwarder".to_owned()),
+        ]
+    );
 }
 
 #[test]

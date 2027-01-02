@@ -36,7 +36,7 @@ impl Monitor {
         counts: crate::hilink::Counts,
         config: &crate::Monitoring,
         mut log: impl FnMut(serde_json::Value),
-    ) -> Vec<(&'static str, String)> {
+    ) -> Vec<(&'static str, String, &'static str)> {
         let mut notices = Vec::new();
         let thresholds = [config.memory_warn_percent, config.memory_full_percent];
         // Нулевая ёмкость не позволяет оценить заполнение, но рост счётчиков всё ещё виден.
@@ -55,7 +55,8 @@ impl Monitor {
             );
             notices.push((
                 "sim_growth",
-                "Новые SMS в памяти SIM. Проверьте их вручную.".to_owned(),
+                "Новые SMS в памяти SIM".to_owned(),
+                "Проверьте на модеме",
             ));
         }
         for (component, label, usage, used, max) in [
@@ -76,9 +77,8 @@ impl Monitor {
                 if reached {
                     notices.push((
                         "memory",
-                        format!(
-                            "Память {label}: {threshold}% или больше. Освободите место вручную."
-                        ),
+                        format!("Память {label}: {threshold}%"),
+                        "Освободите ящик",
                     ));
                 }
             }
@@ -122,7 +122,7 @@ mod tests {
         };
         assert!(observe(2, 1).is_empty());
         assert!(observe(2, 3).is_empty());
-        assert!(matches!(observe(3, 1).as_slice(), [("sim_growth", _)]));
+        assert!(matches!(observe(3, 1).as_slice(), [("sim_growth", _, _)]));
     }
 
     #[test]

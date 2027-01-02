@@ -3,6 +3,14 @@
 Все заметные изменения проекта фиксируются в этом файле.
 Файл формируется локально по истории Git с помощью закреплённой версии `git-cliff`.
 
+## v0.3.0 — 2027-01-02
+
+[Полное сравнение изменений](https://github.com/fUS1ONd/modem-sms-forwarder/compare/v0.2.1...v0.3.0)
+
+### Новые возможности
+
+- обновлено оформление уведомлений Telegram через entities и компактные кнопки ([#69](https://github.com/fUS1ONd/modem-sms-forwarder/pull/69), [dd234ae](https://github.com/fUS1ONd/modem-sms-forwarder/commit/dd234aea5877fc5022227b9b3f13c82f6b1fc35e))
+
 ## v0.2.1 — 2027-01-02
 
 [Полное сравнение изменений](https://github.com/fUS1ONd/modem-sms-forwarder/compare/v0.2.0...v0.2.1)

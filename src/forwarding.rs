@@ -3,8 +3,7 @@
 use crate::{
     Config, Secrets, hilink,
     sms::{Formatter, Inbox, Notification},
-    sms_codes::MessageMarkup,
-    telegram::{self, DeliveryError},
+    telegram::{self, DeliveryError, OutgoingMarkup, service_notice},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -21,21 +20,25 @@ use std::{
 enum Outgoing {
     Sms(Notification),
     Outage(crate::outage::Notice),
-    Notice { kind: &'static str, text: String },
+    Notice {
+        kind: &'static str,
+        text: String,
+        markup: Option<OutgoingMarkup>,
+    },
 }
 
 impl Outgoing {
     fn attempt(
         &self,
         format: &Formatter,
-        send: &mut impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
+        send: &mut impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
     ) -> Option<(&'static str, Result<(), DeliveryError>)> {
         match self {
             Self::Sms(item) => Some(("sms", send(&item.text, item.markup.as_ref()))),
-            Self::Notice { kind, text } => Some((kind, send(text, None))),
+            Self::Notice { kind, text, markup } => Some((kind, send(text, markup.as_ref()))),
             Self::Outage(notice) => {
-                let (kind, text) = notice.message(format)?;
-                let result = send(&text, None);
+                let (kind, text, markup) = notice.message(format)?;
+                let result = send(&text, Some(&markup));
                 if matches!(result, Ok(()) | Err(DeliveryError::RequestRejected)) {
                     notice.finish(kind, result.is_ok());
                 }
@@ -201,13 +204,20 @@ fn poll(
             }
         };
         if let Some(counts) = counts {
-            let now = wall();
             let notices = memory.observe(counts, &config.monitoring, |event| {
                 shared.log("info", event)
             });
-            for (kind, message) in notices {
-                let text = format!("{message}\n{}", format.time(now));
-                if tx.send(Outgoing::Notice { kind, text }).is_err() {
+            let sim_tail = format!("(SIM {})", format.suffix());
+            for (kind, title, action) in notices {
+                let (text, markup) = service_notice(&title, Some(action), Some(&sim_tail));
+                if tx
+                    .send(Outgoing::Notice {
+                        kind,
+                        text,
+                        markup: Some(markup),
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -244,13 +254,14 @@ fn poll(
 
 fn notice(
     shared: &Shared,
-    send: &mut impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
+    send: &mut impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
     sleep: &mut impl FnMut(Duration),
     text: &str,
+    markup: Option<&OutgoingMarkup>,
     mut event: Value,
 ) {
     // Сводка и предупреждение об отклонении не открывают новый инцидент, но лимит действует и для следующей SMS.
-    let result = send(text, None);
+    let result = send(text, markup);
     event["attempt"] = 1.into();
     event["result"] = if result.is_ok() { "ok" } else { "error" }.into();
     if let Err(error) = result {
@@ -272,7 +283,7 @@ fn notice(
 fn deliver(
     shared: &Shared,
     rx: mpsc::Receiver<Outgoing>,
-    mut send: impl FnMut(&str, Option<&MessageMarkup>) -> Result<(), DeliveryError>,
+    mut send: impl FnMut(&str, Option<&OutgoingMarkup>) -> Result<(), DeliveryError>,
     clock: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) {
@@ -300,9 +311,7 @@ fn deliver(
                         Outgoing::Sms(_) => shared.depth.fetch_sub(1, Ordering::Relaxed) - 1,
                         _ => shared.depth.load(Ordering::Relaxed),
                     };
-                    let recovery = outage
-                        .take()
-                        .map(|start| (confirmed.duration_since(start), Timestamp::now()));
+                    let recovery = outage.take().map(|start| confirmed.duration_since(start));
                     let is_report = matches!(outgoing, Outgoing::Outage(_));
                     if result.is_ok() {
                         let mut event = json!({
@@ -322,15 +331,18 @@ fn deliver(
                         if let Outgoing::Sms(item) = outgoing {
                             shared.log("error", event);
                             rejected.push(item);
-                            let warning = format!(
-                                "Telegram отклонил SMS. Проверьте ящик модема.\n{}",
-                                format.time(Timestamp::now())
+                            let sim_tail = format!("(SIM {})", format.suffix());
+                            let (warning, warning_markup) = service_notice(
+                                "Telegram отклонил SMS",
+                                Some("Прочтите её в ящике модема"),
+                                Some(&sim_tail),
                             );
                             notice(
                                 shared,
                                 &mut send,
                                 &mut sleep,
                                 &warning,
+                                Some(&warning_markup),
                                 json!({
                                     "event":"delivery", "type":"rejection_warning"
                                 }),
@@ -339,7 +351,7 @@ fn deliver(
                             shared.log("warn", event);
                         }
                     }
-                    if let Some((duration, at)) = recovery {
+                    if let Some(duration) = recovery {
                         if is_report {
                             // Повтор служебной отправки уже сообщает актуальный исход инцидента.
                             shared.log(
@@ -352,16 +364,15 @@ fn deliver(
                             );
                             break;
                         }
-                        let summary = format!(
-                            "Доставка SMS восстановлена. {}\nДлительность сбоя: {} с.",
-                            format.time(at),
-                            duration.as_secs()
-                        );
+                        let tail = format!("Пауза {}", Formatter::duration(duration));
+                        let (summary, summary_markup) =
+                            service_notice("Доставка в Telegram восстановлена", None, Some(&tail));
                         notice(
                             shared,
                             &mut send,
                             &mut sleep,
                             &summary,
+                            Some(&summary_markup),
                             json!({
                                 "event":"recovery", "type":"delivery_summary",
                                 "duration_ms":duration.as_millis(),
@@ -431,6 +442,7 @@ mod tests {
             tx.send(Outgoing::Notice {
                 kind: "memory",
                 text: text.into(),
+                markup: None,
             })
             .unwrap();
         }
@@ -441,7 +453,11 @@ mod tests {
             &shared,
             rx,
             |text, markup| {
-                assert!(markup.is_none());
+                if text.contains("восстановлена") {
+                    assert!(markup.is_some());
+                } else {
+                    assert!(markup.is_none());
+                }
                 sent.push(text.to_owned());
                 match sent.len() {
                     1 => Err(DeliveryError::ChannelUnavailable),
@@ -455,7 +471,7 @@ mod tests {
         );
         assert_eq!(sent.len(), 5);
         assert_eq!(sent[..3], ["first"; 3]);
-        assert!(sent[3].contains("восстановлена") && sent[3].contains("3 с."));
+        assert!(sent[3].contains("восстановлена") && sent[3].contains("Пауза 3 с"));
         assert_eq!(sent[4], "second");
         assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
     }
@@ -530,7 +546,7 @@ mod tests {
             },
         );
         assert_eq!(attempts[..9], ["first"; 9]);
-        assert!(attempts[9].contains("269 с"));
+        assert!(attempts[9].contains("Пауза 4 мин 29 с"));
         assert_eq!(attempts[10..], ["second"]);
         assert_eq!(waits, [1, 2, 90, 8, 16, 32, 60, 60]);
         assert_eq!(shared.depth.load(Ordering::Relaxed), 0);
@@ -665,7 +681,7 @@ mod poll_tests {
                         }
                     } else {
                         summaries += 1;
-                        assert!(text.contains("восстановлена") && text.contains("1 с."));
+                        assert!(text.contains("восстановлена") && text.contains("Пауза 1 с"));
                     }
                     Ok(())
                 },

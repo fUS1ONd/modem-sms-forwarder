@@ -86,7 +86,7 @@ fn short_failure_is_silent_and_partial_snapshot_does_not_confirm_recovery() {
     assert_eq!(sent[0].0, 240);
     assert!(sent[0].1.contains("повреждён"));
     assert_eq!(sent[1].0, 260);
-    assert!(sent[1].1.contains("восстановлен") && sent[1].1.contains("140 с."));
+    assert!(sent[1].1.contains("восстановлен") && sent[1].1.contains("2 мин 20 с"));
 }
 
 const OK: &str = "<response><SimStatus>1</SimStatus><ServiceStatus>2</ServiceStatus><ConnectionStatus>902</ConnectionStatus></response>";
@@ -119,7 +119,7 @@ fn radio_failure_keeps_forwarding_until_explicit_recovery() {
         assert_eq!(sent[1].0, 120);
         assert!(sent[1].1.contains(reason));
         assert_eq!(sent[2].0, 140);
-        assert!(sent[2].1.contains("140 с."));
+        assert!(sent[2].1.contains("2 мин 20 с"));
     }
 }
 
@@ -200,15 +200,15 @@ fn retry_reflects_which_side_recovered_first() {
         });
         if modem_first {
             assert_eq!(sent.len(), 1, "{sent:?}");
-            assert!(sent[0].contains("Начало") && sent[0].contains("Окончание"));
-            assert!(sent[0].contains("01.01.1970 09:00:00 Asia/Tokyo"));
-            assert!(sent[0].contains("01.01.1970 09:02:30 Asia/Tokyo"));
+            assert!(sent[0].contains("Сбой приёма завершён"));
+            assert!(sent[0].contains("09:00–09:02"));
         } else {
             assert_eq!(sent.len(), 2, "{sent:?}");
             assert!(sent[0].contains("Модем не отвечает"));
+            assert!(sent[0].contains("09:00"));
             assert!(sent[1].contains("восстановлен"));
         }
-        assert!(sent.last().unwrap().contains("150 с."));
+        assert!(sent.last().unwrap().contains("2 мин 30 с"));
     }
 }
 
@@ -245,7 +245,7 @@ fn repeated_session_error_after_refresh_identifies_sms_api() {
     );
     assert_eq!(sent.len(), 2);
     assert!(sent[0].1.contains("SMS API"));
-    assert!(sent[1].1.contains("122 с."));
+    assert!(sent[1].1.contains("2 мин 2 с"));
 }
 
 #[test]
@@ -331,9 +331,9 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
     );
     assert_eq!(sent.len(), 4);
     assert!(sent[0].starts_with("first\n\n"));
-    assert!(sent[1].contains("Окончание") && sent[1].contains("159 с."));
+    assert!(sent[1].contains("Сбой приёма завершён") && sent[1].contains("2 мин 39 с"));
     assert!(sent[2].starts_with("second\n\n"));
-    assert!(sent[3].contains("Окончание") && sent[3].contains("139 с."));
+    assert!(sent[3].contains("Сбой приёма завершён") && sent[3].contains("2 мин 19 с"));
 }
 
 #[test]
