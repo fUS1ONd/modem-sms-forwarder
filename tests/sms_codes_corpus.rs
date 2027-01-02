@@ -537,32 +537,40 @@ fn main_corpus_is_valid() {
     let report = CoverageReport::build(&main, None);
     println!("{report}");
 
-    assert_eq!(report.main.total, 292);
-    assert_eq!(report.main.by_lang.get("ru").copied(), Some(146));
-    assert_eq!(report.main.by_lang.get("en").copied(), Some(146));
-    assert_eq!(report.main.by_category.get("digital").copied(), Some(54));
+    assert_eq!(report.main.total, 492);
+    assert!((corpus::COMBINED_MIN_TOTAL..=corpus::COMBINED_MAX_TOTAL).contains(&report.main.total));
+    assert_eq!(report.main.by_lang.get("ru").copied(), Some(246));
+    assert_eq!(report.main.by_lang.get("en").copied(), Some(246));
+    assert_eq!(report.main.by_category.get("digital").copied(), Some(88));
     assert_eq!(
         report.main.by_category.get("google_and_delimited").copied(),
-        Some(28)
+        Some(48)
     );
     assert_eq!(
         report.main.by_category.get("alphanumeric").copied(),
-        Some(28)
+        Some(48)
     );
     assert_eq!(
         report.main.by_category.get("banking_with_noise").copied(),
-        Some(36)
+        Some(62)
     );
     assert_eq!(
         report.main.by_category.get("multi_or_repeat").copied(),
-        Some(28)
+        Some(48)
     );
     assert_eq!(
         report.main.by_category.get("webotp_android_intl").copied(),
-        Some(28)
+        Some(48)
     );
-    assert_eq!(report.main.by_category.get("negative").copied(), Some(90));
-    assert!(report.main.unique_families >= 120);
+    assert_eq!(report.main.by_category.get("negative").copied(), Some(150));
+    for &(cat, min_count) in corpus::COMBINED_CATEGORY_MINS {
+        let count = report.main.by_category.get(cat).copied().unwrap_or(0);
+        assert!(
+            count >= min_count,
+            "category {cat} below minimum {min_count}: {count}"
+        );
+    }
+    assert_eq!(report.main.unique_families, 492);
 }
 
 #[test]

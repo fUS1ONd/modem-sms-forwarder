@@ -95,8 +95,8 @@ fn main_corpus_all_cases_match_exactly() {
 
     assert_eq!(
         corpus.cases.len(),
-        292,
-        "expected full 292-case main corpus"
+        492,
+        "expected full 492-case main corpus"
     );
     assert!(
         failures.is_empty(),
@@ -698,5 +698,154 @@ fn property_based_invariants_across_all_formats_unicode_and_repeats() {
             body.push_str(alphabet[rng.range(alphabet.len())]);
         }
         assert_extraction_and_markup_invariants(headers[rng.range(headers.len())], &body);
+    }
+}
+
+#[test]
+fn recognizes_extended_contextual_code_phrasings_without_false_positives() {
+    let positive_cases = [
+        // 1. Существительное с контекстом безопасности после кода.
+        (
+            "48291037 — секретное число для подтверждения операции в NorthBank.",
+            vec!["48291037"],
+            vec!["48291037"],
+        ),
+        (
+            "615294 — одноразовый ключ для входа в DemoPortal.",
+            vec!["615294"],
+            vec!["615294"],
+        ),
+        // 2. Русские глаголы ввода и действия с аккаунтом/почтой/доступом.
+        (
+            "Укажите 384912, чтобы привязать резервную почту к CloudDemo.",
+            vec!["384912"],
+            vec!["384912"],
+        ),
+        (
+            "Впишите 904215, чтобы разблокировать профиль в SafeDemo.",
+            vec!["904215"],
+            vec!["904215"],
+        ),
+        // 3. Английские глаголы ввода (инфинитив, герундий) и действия безопасности.
+        (
+            "Type 0048 into the DeskDemo prompt to unlock your workspace.",
+            vec!["0048"],
+            vec!["0048"],
+        ),
+        (
+            "ClinicDemo portal: apply [0719] to finish verification.",
+            vec!["0719"],
+            vec!["0719"],
+        ),
+        (
+            "BrowserDemo: provide 048-921 to verify your new session.",
+            vec!["048-921"],
+            vec!["048921"],
+        ),
+        (
+            "<#> Approve new device pairing for SyncDemo by entering 741852 in the app.\nAb3Cd5Ef7Gh",
+            vec!["741852"],
+            vec!["741852"],
+        ),
+        // 4. Сочетания `<auth qualifier> number` без слова code.
+        (
+            "MailDemo confirmation number is 008314. Keep it private.",
+            vec!["008314"],
+            vec!["008314"],
+        ),
+        (
+            "VaultDemo security number: 529104.",
+            vec!["529104"],
+            vec!["529104"],
+        ),
+        // 5. Стрелочный разделитель после заголовка двухэтапной проверки.
+        (
+            "BoxDemo 2-step check -> 683104 (valid for one login only).",
+            vec!["683104"],
+            vec!["683104"],
+        ),
+        (
+            "AppDemo two-step verification ⇒ 192837",
+            vec!["192837"],
+            vec!["192837"],
+        ),
+        // 6. Контекст подтверждения и предупреждение о неразглашении после кода.
+        (
+            "Подтверждение смены номера в ShopDemo (003-842). Никому не передавайте.",
+            vec!["003-842"],
+            vec!["003842"],
+        ),
+        (
+            "Identity check for PayDemo: 504819. Do not share this with anyone.",
+            vec!["504819"],
+            vec!["504819"],
+        ),
+        // 7. Буквенно-цифровые коды доступа с учётом регистра и многошаговые коды.
+        (
+            "KeyDemo: основной код доступа Qm72Vx, резервный код доступа qm72vx.",
+            vec!["Qm72Vx", "qm72vx"],
+            vec!["Qm72Vx", "qm72vx"],
+        ),
+        (
+            "GateDemo: step-1 code 48192, step-2 code K9m3T7. Repeat step-1 code: 48192.",
+            vec!["48192", "K9m3T7", "48192"],
+            vec!["48192", "K9m3T7"],
+        ),
+        // 8. Многострочный заголовок подтверждения телефона с двоеточием.
+        (
+            "TransitDemo\nПодтверждение номера телефона:\n7391042\nЕсли вы не запрашивали, игнорируйте.",
+            vec!["7391042"],
+            vec!["7391042"],
+        ),
+        // 9. Банковский шаблон 3-D Secure.
+        (
+            "BankDemo 3-D Secure: 618294 confirms EUR 45.10 on card ****2201. Balance $980.00.",
+            vec!["618294"],
+            vec!["618294"],
+        ),
+        // 10. Код, обёрнутый в одиночные звёздочки (разметка Markdown).
+        (
+            "🔐 StoreDemo: <b>код подтверждения</b> *083412* — не пересылайте сообщение",
+            vec!["083412"],
+            vec!["083412"],
+        ),
+    ];
+
+    for (body, expected_subs, expected_btns) in positive_cases {
+        let ext = sms_codes::extract(body);
+        let got_subs: Vec<&str> = ext.matches.iter().map(|m| m.slice(body).unwrap()).collect();
+        assert_eq!(got_subs, expected_subs, "body={body:?}");
+        assert_eq!(ext.buttons, expected_btns, "body={body:?}");
+        assert_extraction_and_markup_invariants(
+            "Demo · SIM 0001\n01.03.2026 12:00:00 МСК\n\n",
+            body,
+        );
+    }
+
+    let negative_cases = [
+        "Your order confirmation number is 849201. Delivery tomorrow.",
+        "Booking confirmation number: 492018 for your flight.",
+        "Номер бронирования 738291 подтвержден. Никому не передавайте.",
+        "Подтверждение заказа №482-910. Никому не передавайте.",
+        "Apply promo code 492018 to unlock free shipping.",
+        "Provide your account number 592018 when calling support.",
+        "Error code E404 on step-2 setup. Try again later.",
+        "Model number is 482910. Keep your receipt.",
+        "2-step check is now enabled on your account.",
+        "Provide reference 482910 for invoice 918273.",
+        "Order 482910 -> confirmed for dispatch.",
+        "<#> Welcome to SyncDemo! Your profile is ready.\nAb3Cd5Ef7Gh",
+        "Карта *4321* заблокирована. Код не требуется.",
+        "Ваш номер телефона:\n5550199",
+        "Заказ:\n482910\nДоставка завтра.",
+        "PayDemo card ****3310 balance $1,420.00.",
+    ];
+
+    for body in negative_cases {
+        let ext = sms_codes::extract(body);
+        assert!(
+            ext.matches.is_empty() && ext.buttons.is_empty(),
+            "unexpected match for negative body={body:?}: {ext:?}"
+        );
     }
 }
