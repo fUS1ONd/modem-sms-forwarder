@@ -26,6 +26,14 @@ struct CategoryCounts {
     btn_exact: usize,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FamilyCounts {
+    cases: usize,
+    tp: usize,
+    fp: usize,
+    fn_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ErrorRecord {
     id: String,
@@ -54,6 +62,7 @@ struct EvalReport {
     btn_exact: usize,
     negative_fp: usize,
     by_category: BTreeMap<String, CategoryCounts>,
+    by_family: BTreeMap<String, FamilyCounts>,
     errors: Vec<ErrorRecord>,
 }
 
@@ -154,6 +163,14 @@ impl fmt::Display for EvalReport {
                 stats.cases,
             )?;
         }
+        writeln!(f, "  by_family:")?;
+        for (family, stats) in &self.by_family {
+            writeln!(
+                f,
+                "    {family}: cases={}, TP={}, FP={}, FN={}",
+                stats.cases, stats.tp, stats.fp, stats.fn_count
+            )?;
+        }
         writeln!(f, "  errors ({}):", self.errors.len())?;
         for err in &self.errors {
             writeln!(
@@ -188,6 +205,7 @@ fn evaluate_corpus(corpus_file: &CorpusFile) -> EvalReport {
         btn_exact: 0,
         negative_fp: 0,
         by_category: BTreeMap::new(),
+        by_family: BTreeMap::new(),
         errors: Vec::new(),
     };
 
@@ -283,6 +301,12 @@ fn evaluate_corpus(corpus_file: &CorpusFile) -> EvalReport {
         if buttons_exact {
             cat.btn_exact += 1;
         }
+
+        let fam = report.by_family.entry(case.family.clone()).or_default();
+        fam.cases += 1;
+        fam.tp += case_tp;
+        fam.fp += case_fp;
+        fam.fn_count += case_fn;
 
         if case_fp > 0
             || case_fn > 0
@@ -438,8 +462,30 @@ fn evaluator_counts_metrics_accurately_and_never_leaks_sms_content() {
     assert!((report.precision_pct() - (200.0 / 3.0)).abs() < 0.01);
     assert!((report.recall_pct() - (200.0 / 3.0)).abs() < 0.01);
     assert_eq!(report.errors.len(), 3);
+    assert_eq!(report.by_family.len(), 4);
+    assert_eq!(
+        report.by_family.get("fam-tp-ok"),
+        Some(&FamilyCounts {
+            cases: 1,
+            tp: 1,
+            fp: 0,
+            fn_count: 0,
+        })
+    );
+    assert_eq!(
+        report.by_family.get("fam-neg-fp"),
+        Some(&FamilyCounts {
+            cases: 1,
+            tp: 0,
+            fp: 1,
+            fn_count: 0,
+        })
+    );
 
     let rendered = report.to_string();
+    assert!(rendered.contains("by_family:"));
+    assert!(rendered.contains("fam-tp-ok: cases=1, TP=1, FP=0, FN=0"));
+    assert!(rendered.contains("fam-neg-fp: cases=1, TP=0, FP=1, FN=0"));
     for secret in [
         "SECRET_MARKER_ONE",
         "SECRET_MARKER_TWO",

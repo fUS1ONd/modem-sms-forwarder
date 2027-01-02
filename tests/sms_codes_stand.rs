@@ -86,10 +86,9 @@ fn inject_text(state_dir: &std::path::Path, sender: &str, text: &str) {
     .unwrap();
 }
 
-#[test]
-fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
+fn start_ready_local_stand(prefix: &str) -> (PathBuf, StandInstance) {
     let state_dir = tempfile::Builder::new()
-        .prefix("msf-codes-ext-")
+        .prefix(prefix)
         .tempdir()
         .unwrap()
         .keep();
@@ -103,9 +102,9 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
         log_level: "info".into(),
         mode: StandMode::Local,
     };
-    let mut stand = StandInstance::start(&opts).unwrap();
-    let mut empty = Cursor::new(Vec::<u8>::new());
+    let stand = StandInstance::start(&opts).unwrap();
 
+    // Ждём первичный опрос пустого виртуального ящика HiLink.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let status = unwrap_ok(send_control_request(&state_dir, &ControlRequest::Status).unwrap());
@@ -114,6 +113,23 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
         }
         thread::sleep(Duration::from_millis(50));
     }
+
+    (state_dir, stand)
+}
+
+fn assert_socks5_telegram_only(parsed: &Value) {
+    for req in parsed["socks5_requests"].as_array().unwrap() {
+        assert_eq!(req["atyp"], 3);
+        assert_eq!(req["domain"], "api.telegram.org");
+        assert_eq!(req["port"], 443);
+        assert_eq!(req["allowed"], true);
+    }
+}
+
+#[test]
+fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
+    let (state_dir, mut stand) = start_ready_local_stand("msf-codes-ext-");
+    let mut empty = Cursor::new(Vec::<u8>::new());
 
     let scenarios: &[(&str, &str, &[&str], &[&str])] = &[
         // Google G- (выделяется и копируется только 6 цифр)
@@ -244,12 +260,7 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
     );
     assert_copy_buttons(p_gen, &[expected_google_digits.as_str()]);
 
-    for req in parsed["socks5_requests"].as_array().unwrap() {
-        assert_eq!(req["atyp"], 3);
-        assert_eq!(req["domain"], "api.telegram.org");
-        assert_eq!(req["port"], 443);
-        assert_eq!(req["allowed"], true);
-    }
+    assert_socks5_telegram_only(&parsed);
 
     stand.stop();
 
@@ -279,33 +290,8 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
 
 #[test]
 fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
-    let state_dir = tempfile::Builder::new()
-        .prefix("msf-codes-")
-        .tempdir()
-        .unwrap()
-        .keep();
-    let opts = StartOptions {
-        state_dir: state_dir.clone(),
-        binary_path: PathBuf::from(env!("CARGO_BIN_EXE_modem-sms-forwarder")),
-        chat_id: 42,
-        sim_suffix: "0012".into(),
-        fast_interval_secs: 1,
-        timezone: "Europe/Moscow".into(),
-        log_level: "info".into(),
-        mode: StandMode::Local,
-    };
-    let mut stand = StandInstance::start(&opts).unwrap();
+    let (state_dir, mut stand) = start_ready_local_stand("msf-codes-");
     let mut empty = Cursor::new(Vec::<u8>::new());
-
-    // Ждём первичный опрос пустого виртуального ящика HiLink.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let status = unwrap_ok(send_control_request(&state_dir, &ControlRequest::Status).unwrap());
-        if status["hilink_requests"]["sms_list"].as_u64().unwrap_or(0) >= 1 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 
     // 1. Произвольная SMS с эмодзи, шумом и повтором кода.
     let custom = "🔐 Карта *4321. Сумма 1500 ₽. Код: 0042. OTP: 123456. Повтор: 0042";
@@ -443,12 +429,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     assert_eq!(after["count"], 5);
 
     // Весь трафик прошёл через локальный SOCKS5h.
-    for req in parsed["socks5_requests"].as_array().unwrap() {
-        assert_eq!(req["atyp"], 3);
-        assert_eq!(req["domain"], "api.telegram.org");
-        assert_eq!(req["port"], 443);
-        assert_eq!(req["allowed"], true);
-    }
+    assert_socks5_telegram_only(&parsed);
 
     stand.stop();
 
