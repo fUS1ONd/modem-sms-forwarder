@@ -290,7 +290,14 @@ fn one_page_forwarding_through_proxy_survives_restart() {
         assert_eq!(body["link_preview_options"]["is_disabled"], true);
         let text = body["text"].as_str().unwrap();
         assert!(text.contains("MARKER_a") && text.contains("0012") && text.contains("МСК"));
-        bodies.push(text.split_once("\n\nMARKER_").unwrap().1.to_owned());
+        bodies.push(
+            text.split_once("\n\n")
+                .unwrap()
+                .0
+                .strip_prefix("MARKER_")
+                .unwrap()
+                .to_owned(),
+        );
     }
     assert_eq!(
         bodies,
@@ -456,7 +463,7 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
             payload["text"]
                 .as_str()
                 .unwrap()
-                .ends_with(&format!("\n\nMARKER_{body}"))
+                .starts_with(&format!("MARKER_{body}\n\n"))
         );
     }
     for (req, prefix) in requests[1..9].iter().zip(expected) {
@@ -660,7 +667,7 @@ fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
         let row = row.as_array().unwrap();
         assert_eq!(row.len(), 1);
         let button = &row[0];
-        assert_eq!(button["text"], format!("📋 Скопировать {value}"));
+        assert_eq!(button["text"], format!("Скопировать {value}"));
         assert_eq!(button["copy_text"]["text"], value);
         assert!(button.get("callback_data").is_none());
     }
@@ -731,7 +738,7 @@ fn forwards_digital_codes_with_utf16_entities_copy_buttons_and_no_leaks() {
     assert_eq!(payload["link_preview_options"]["is_disabled"], true);
     assert_eq!(
         payload["text"].as_str().unwrap(),
-        format!("Bank 🚀 999999 · SIM 0012\n01.03.2026 12:00:00 МСК\n\n{content}")
+        format!("{content}\n\nBank 🚀 999999 · SIM 0012\n01.03.2026 12:00:00 МСК")
     );
     assert_eq!(recover_utf16_entities(&payload), ["0042", "123456", "0042"]);
     assert_copy_buttons(&payload, &["0042", "123456"]);

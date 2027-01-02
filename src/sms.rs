@@ -85,10 +85,10 @@ impl<'a> Formatter<'a> {
             "обнаружено "
         };
         let time = self.time(received.unwrap_or(now));
-        let header = format!("{} · SIM {}\n{prefix}{time}\n\n", sms.sender, self.suffix);
+        let footer = format!("\n\n{} · SIM {}\n{prefix}{time}", sms.sender, self.suffix);
         let extraction = sms_codes::extract(&sms.content);
-        let text = format!("{header}{}", sms.content);
-        let markup = sms_codes::build_markup(&text, header.len(), &sms.content, &extraction);
+        let text = format!("{}{footer}", sms.content);
+        let markup = sms_codes::build_markup(&text, 0, &sms.content, &extraction);
         Notification {
             sender: sms.sender,
             text,
@@ -235,7 +235,7 @@ mod tests {
         };
         assert_eq!(
             message("2026-02-28 11:22:33"),
-            format!("Sender · SIM 0012\n28.02.2026 11:22:33 МСК\n\n{body}")
+            format!("{body}\n\nSender · SIM 0012\n28.02.2026 11:22:33 МСК")
         );
         assert!(message("2026-02-28T11:22:33Z").contains("14:22:33 МСК"));
         for date in [
@@ -302,7 +302,7 @@ mod tests {
         );
         assert_eq!(
             with_code.text,
-            "Код 999999 🚀 · SIM 0012\n28.02.2026 11:22:33 МСК\n\n🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456"
+            "🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456\n\nКод 999999 🚀 · SIM 0012\n28.02.2026 11:22:33 МСК"
         );
         let markup = with_code.markup.expect("должно быть оформление кодов");
         assert_eq!(markup.copy_buttons, vec!["0042", "123456"]);
