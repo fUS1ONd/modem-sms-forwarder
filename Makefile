@@ -23,3 +23,4 @@ verify-changelog:
 	$(MAKE) check-changelog
 	python3 scripts/verify-changelog.py
 	python3 scripts/test_changelog_edge_cases.py
+	python3 scripts/test_changelog_v2_edge_cases.py

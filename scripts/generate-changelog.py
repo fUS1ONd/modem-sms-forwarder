@@ -17,15 +17,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PR_MERGE_RE = re.compile(r"^Merge pull request #(\d+) from ([^\s]+)$")
-SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-SEMVER_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+SEMVER_TAG_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 CONVENTIONAL_RE = re.compile(r"^([a-z]+)(?:\(([^)]+)\))?(!)?:\s+(.+)$")
-SERVICE_TITLE_RE = re.compile(
-    r"^(?:"
-    r"release:"
-    r"|chore:\s+(?:подготовить выпуск|выпустить)\s+v\d+\.\d+\.\d+$"
-    r"|chore:\s+продвинуть\s+dev\s+в\s+main(?:\s+для\s+v\d+\.\d+\.\d+)?$"
-    r")"
+PROMOTION_TITLE_RE = re.compile(
+    r"^chore:\s+продвинуть\s+dev\s+в\s+main(?:\s+для\s+v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$"
+)
+PREP_TITLE_RE = re.compile(
+    r"^(?:release:|chore:\s+(?:подготовить выпуск|выпустить)\s+v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$)"
 )
 EXPECTED_GIT_CLIFF_VERSION = "2.14.2"
 
@@ -90,7 +89,7 @@ def load_type_groups(config_path: Path) -> dict[str, str]:
         raise ChangelogError(f"Не найден файл конфигурации: {config_path}")
     try:
         data = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ChangelogError(f"Не удалось прочитать конфигурацию {config_path}: {exc}") from exc
     parsers = (data.get("git") or {}).get("commit_parsers")
     if not isinstance(parsers, list) or not parsers:
@@ -156,7 +155,7 @@ def resolve_repo_url(repo: Path, explicit: str | None) -> str:
     raise ChangelogError("Не удалось определить GitHub URL из remote.origin.url; передайте --repo-url явно")
 
 
-def read_release_tags(repo: Path, *, allow_empty: bool = False) -> list[TagInfo]:
+def read_release_tags(repo: Path) -> list[TagInfo]:
     fmt = FIELD_SEP.join(
         [
             "%(refname:short)",
@@ -201,8 +200,6 @@ def read_release_tags(repo: Path, *, allow_empty: bool = False) -> list[TagInfo]
         seen_commits[target_sha] = name
         version_key = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
         tags.append(TagInfo(name=name, version_key=version_key, commit_sha=target_sha, timestamp=int(raw_ts)))
-    if not tags and not allow_empty:
-        raise ChangelogError("В репозитории не найдено ни одного тега выпуска формата vX.Y.Z")
     tags.sort(key=lambda tag: tag.version_key)
     return tags
 
@@ -213,7 +210,7 @@ def read_target_version(repo: Path) -> tuple[str, tuple[int, int, int]] | None:
         return None
     try:
         data = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ChangelogError(f"Не удалось прочитать Cargo.toml: {exc}") from exc
     package = data.get("package")
     raw_version = package.get("version") if isinstance(package, dict) else None
@@ -235,7 +232,7 @@ def read_head_tag(repo: Path, name: str, version_key: tuple[int, int, int]) -> T
 
 
 def resolve_release_sequence(repo: Path) -> list[TagInfo]:
-    tags = read_release_tags(repo, allow_empty=True)
+    tags = read_release_tags(repo)
     target = read_target_version(repo)
 
     if target is None:
@@ -360,8 +357,12 @@ def is_release_branch(source_ref: str) -> bool:
     return source_ref == "dev" or source_ref.split("/", 1)[-1] == "dev"
 
 
+def is_promotion_title(title: str) -> bool:
+    return bool(PROMOTION_TITLE_RE.match(title.strip()))
+
+
 def is_service_title(title: str) -> bool:
-    return bool(SERVICE_TITLE_RE.match(title.strip()))
+    return is_promotion_title(title) or bool(PREP_TITLE_RE.match(title.strip()))
 
 
 def build_commit_entry(
@@ -446,17 +447,18 @@ def collect_release_entries(
         side_branches[sha] = other_anc - first_anc
 
     # Сводным считается PR, чья боковая ветка включает хотя бы один другой merge-коммит PR.
-    # Выпускным считается PR продвижения ветки dev в main либо со служебным заголовком (is_service_title).
-    # Внутренние коммиты любого листового PR (кроме продвижения dev -> main) подавляются.
+    # Продвижением считается merge из ветки dev либо PR со служебным заголовком продвижения:
+    # его боковая ветка не подавляется, чтобы прямые коммиты выпуска не терялись.
+    # Внутренние коммиты остальных листовых PR (включая подготовку версии) подавляются.
     excluded_prs: set[str] = set()
     internal_of_leaf_prs: set[str] = set()
     for sha, (pr_number, source_ref) in pr_merges.items():
         nested_prs = side_branches[sha].intersection(pr_merges)
         title_line = first_nonempty_line(commits[sha].body)
-        release_branch_merge = is_release_branch(source_ref)
-        if not nested_prs and not release_branch_merge:
+        is_promotion_pr = is_release_branch(source_ref) or is_promotion_title(title_line)
+        if not nested_prs and not is_promotion_pr:
             internal_of_leaf_prs.update(side_branches[sha])
-        if nested_prs or release_branch_merge or is_service_title(title_line):
+        if nested_prs or is_promotion_pr or is_service_title(title_line):
             excluded_prs.add(sha)
 
     leaf_prs = set(pr_merges) - excluded_prs
@@ -530,6 +532,11 @@ def build_context(repo: Path, repo_url: str, type_groups: dict[str, str]) -> lis
                 )
             if anc.returncode != 1:
                 raise ChangelogError(f"Не удалось проверить порядок тегов {prev_tag.name} и {tag.name}")
+            common = run_git(repo, "merge-base", prev_tag.commit_sha, tag.commit_sha, check=False)
+            if common.returncode != 0 or not common.stdout.strip():
+                raise ChangelogError(
+                    f"Неоднозначная граница версий: тег {tag.name} не имеет общего предка с {prev_tag.name}"
+                )
         entries = collect_release_entries(repo, tag, prev_tag, type_groups)
         # Дата выпуска вычисляется по последнему включённому изменению, чтобы раздел
         # оставался побайтово одинаковым до слияния в main и после постановки тега.
@@ -597,15 +604,18 @@ def render_changelog_bytes(context: list[dict[str, object]], config_path: Path) 
 
 
 def write_atomic(output_path: Path, data: bytes) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".changelog-write-") as work_dir:
-        staged_path = Path(work_dir) / output_path.name
-        staged_path.write_bytes(data)
-        with staged_path.open("rb") as staged_file:
-            os.fsync(staged_file.fileno())
-        os.chmod(staged_path, 0o644)
-        # Атомарная замена в той же директории защищает прежний файл от частичной перезаписи.
-        os.replace(staged_path, output_path)
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".changelog-write-") as work_dir:
+            staged_path = Path(work_dir) / output_path.name
+            staged_path.write_bytes(data)
+            with staged_path.open("rb") as staged_file:
+                os.fsync(staged_file.fileno())
+            os.chmod(staged_path, 0o644)
+            # Атомарная замена в той же директории защищает прежний файл от частичной перезаписи.
+            os.replace(staged_path, output_path)
+    except OSError as exc:
+        raise ChangelogError(f"Не удалось записать файл {output_path}: {exc}") from exc
 
 
 def verify_output_matches(output_path: Path, expected: bytes) -> None:
@@ -633,9 +643,13 @@ def verify_output_matches(output_path: Path, expected: bytes) -> None:
     )
 
 
-def extract_section_markdown(full_bytes: bytes, version: str) -> bytes:
+def validate_section_version(version: str) -> None:
     if not SEMVER_TAG_RE.fullmatch(version):
         raise ChangelogError(f"Некорректный формат версии для --section: ожидается vX.Y.Z, получено {version!r}")
+
+
+def extract_section_markdown(full_bytes: bytes, version: str) -> bytes:
+    validate_section_version(version)
     full_text = full_bytes.decode("utf-8")
     pattern = re.compile(
         rf"(^## {re.escape(version)} — \d{{4}}-\d{{2}}-\d{{2}}\n.*?)(?=^## |\Z)",
@@ -646,10 +660,6 @@ def extract_section_markdown(full_bytes: bytes, version: str) -> bytes:
         raise ChangelogError(f"Версия {version} не найдена в истории изменений")
     section_text = match.group(1).rstrip("\n") + "\n"
     return section_text.encode("utf-8")
-
-
-def render_changelog(context: list[dict[str, object]], config_path: Path, output_path: Path) -> None:
-    write_atomic(output_path, render_changelog_bytes(context, config_path))
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -683,10 +693,8 @@ def main(argv: list[str]) -> int:
     config_path = args.config.resolve()
     output_path = args.output.resolve() if args.output is not None else (None if args.section is not None else Path("CHANGELOG.md").resolve())
     try:
-        if args.section is not None and not SEMVER_TAG_RE.fullmatch(args.section):
-            raise ChangelogError(
-                f"Некорректный формат версии для --section: ожидается vX.Y.Z, получено {args.section!r}"
-            )
+        if args.section is not None:
+            validate_section_version(args.section)
         if args.check and output_path is None:
             raise ChangelogError("Для режима --check с --section необходимо указать --output")
         ensure_full_history(repo)
