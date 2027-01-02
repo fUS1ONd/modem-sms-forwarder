@@ -500,7 +500,12 @@ mod tests {
             &shared,
             rx,
             |text, _markup| {
-                attempts.push(text.lines().last().unwrap().to_owned());
+                let line = if text.contains("восстановлена") {
+                    text.lines().last()
+                } else {
+                    text.lines().next()
+                };
+                attempts.push(line.unwrap().to_owned());
                 match attempts.len() {
                     1 => Err(DeliveryError::ChannelUnavailable),
                     2 => Err(DeliveryError::ResponseLost),
@@ -653,7 +658,7 @@ mod poll_tests {
                 &shared,
                 rx,
                 |text, _markup| {
-                    if let Some((_, body)) = text.split_once("\n\n") {
+                    if let Some((body, _)) = text.split_once("\n\n") {
                         messages.push(body.to_owned());
                         if retry && messages.len() == 1 {
                             return Err(DeliveryError::ResponseLost);
@@ -715,8 +720,8 @@ mod poll_tests {
         }
         assert!(requests[18].body.contains("<ReadCount>50</ReadCount>"));
         assert!(requests[18].headers.contains("MARK_next15"));
-        assert!(items[0].text.ends_with("item-2"));
-        assert!(items[1].text.ends_with("item-3"));
+        assert!(items[0].text.starts_with("item-2\n\n"));
+        assert!(items[1].text.starts_with("item-3\n\n"));
     }
 
     #[test]
@@ -761,8 +766,8 @@ mod poll_tests {
         assert!(requests[8].body.contains("<PageIndex>1</PageIndex>"));
         assert!(requests[15].line.contains("SesTokInfo"));
         assert_eq!(items.len(), 2);
-        assert!(items[0].text.ends_with("item-1"));
-        assert!(items[1].text.ends_with("item-52"));
+        assert!(items[0].text.starts_with("item-1\n\n"));
+        assert!(items[1].text.starts_with("item-52\n\n"));
     }
 
     #[test]
@@ -784,7 +789,7 @@ mod poll_tests {
         );
         assert!(requests[4].line.contains("sms-count"));
         assert_eq!(items.len(), 1);
-        assert!(items[0].text.ends_with("item-1"));
+        assert!(items[0].text.starts_with("item-1\n\n"));
     }
 
     #[test]
@@ -822,7 +827,7 @@ mod poll_tests {
             }
             assert_eq!(items.len(), 51);
             for (item, index) in items.iter().zip(expected) {
-                assert!(item.text.ends_with(&format!("item-{index}")));
+                assert!(item.text.starts_with(&format!("item-{index}\n\n")));
             }
         }
     }

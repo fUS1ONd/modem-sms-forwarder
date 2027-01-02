@@ -172,13 +172,13 @@ fn end_to_end_inject_unicode_repeat_reset_and_no_log_leaks() {
     assert!(msgs[0]["payload"].is_object());
     assert!(msgs[0]["payload"].get("parse_mode").is_none());
     let text0 = msgs[0]["text"].as_str().unwrap();
-    assert!(text0.starts_with("ExampleBank · SIM 0012\n15.06.2026 12:34:56 МСК\n\n"));
-    assert!(text0.ends_with(unicode_body));
+    assert!(text0.starts_with(unicode_body));
+    assert!(text0.ends_with("\n\nExampleBank · SIM 0012\n15.06.2026 12:34:56 МСК"));
     assert!(!out.contains(LOCAL_SYNTHETIC_TOKEN));
 
     let text1 = msgs[1]["text"].as_str().unwrap();
-    assert!(text1.starts_with("Google · SIM 0012\n"));
-    assert!(text1.ends_with(file_body));
+    assert!(text1.starts_with(file_body));
+    assert!(text1.contains("\n\nGoogle · SIM 0012\n"));
 
     // Проверяем, что весь трафик в Telegram прошёл через локальный SOCKS5h по доменному имени.
     let socks = parsed["socks5_requests"].as_array().unwrap();
@@ -259,7 +259,7 @@ fn end_to_end_inject_unicode_repeat_reset_and_no_log_leaks() {
         after_dup["messages"][2]["text"]
             .as_str()
             .unwrap()
-            .ends_with(unicode_body)
+            .starts_with(unicode_body)
     );
 
     // Сбрасываем виртуальный ящик и проверяем, что следующая SMS гарантированно доставляется.
@@ -317,7 +317,7 @@ fn end_to_end_inject_unicode_repeat_reset_and_no_log_leaks() {
         after_reset["messages"][0]["text"]
             .as_str()
             .unwrap()
-            .ends_with(unicode_body)
+            .starts_with(unicode_body)
     );
 
     // Проверяем, что стенд действительно провёл сервис через все 4 API HiLink.
@@ -479,7 +479,7 @@ fn generator_is_deterministic_covers_all_formats_and_enforces_limit() {
             captured["messages"][idx]["text"]
                 .as_str()
                 .unwrap()
-                .ends_with(&item.content)
+                .starts_with(&format!("{}\n\n", item.content))
         );
     }
 

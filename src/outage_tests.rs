@@ -115,7 +115,7 @@ fn radio_failure_keeps_forwarding_until_explicit_recovery() {
             &[0, 10, 120, 130, 140],
         );
         assert_eq!(sent.len(), 3);
-        assert!(sent[0].1.ends_with("\n\nitem"));
+        assert!(sent[0].1.starts_with("item\n\n"));
         assert_eq!(sent[1].0, 120);
         assert!(sent[1].1.contains(reason));
         assert_eq!(sent[2].0, 140);
@@ -330,9 +330,9 @@ fn queued_incidents_collapse_independently_without_reordering_sms() {
         },
     );
     assert_eq!(sent.len(), 4);
-    assert!(sent[0].ends_with("\n\nfirst"));
+    assert!(sent[0].starts_with("first\n\n"));
     assert!(sent[1].contains("Окончание") && sent[1].contains("159 с."));
-    assert!(sent[2].ends_with("\n\nsecond"));
+    assert!(sent[2].starts_with("second\n\n"));
     assert!(sent[3].contains("Окончание") && sent[3].contains("139 с."));
 }
 
@@ -345,5 +345,5 @@ fn losing_modem_during_status_read_also_forces_a_complete_snapshot() {
         &[0, 1],
     );
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].1.ends_with("\n\nrecovered"));
+    assert!(sent[0].1.starts_with("recovered\n\n"));
 }
