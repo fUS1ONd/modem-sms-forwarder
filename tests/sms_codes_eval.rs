@@ -354,7 +354,7 @@ fn eval_configured_or_main_corpus() {
     print!("{report}");
 
     if !is_external {
-        assert_eq!(report.total_cases, 292);
+        assert_eq!(report.total_cases, 492);
         assert_eq!(report.fp, 0);
         assert_eq!(report.fn_count, 0);
         assert_eq!(report.copy_exact, report.copy_total);

@@ -95,8 +95,8 @@ fn main_corpus_all_cases_match_exactly() {
 
     assert_eq!(
         corpus.cases.len(),
-        292,
-        "expected full 292-case main corpus"
+        492,
+        "expected full 492-case main corpus"
     );
     assert!(
         failures.is_empty(),
@@ -791,6 +791,24 @@ fn recognizes_extended_contextual_code_phrasings_without_false_positives() {
             vec!["48192", "K9m3T7", "48192"],
             vec!["48192", "K9m3T7"],
         ),
+        // 8. Многострочный заголовок подтверждения телефона с двоеточием.
+        (
+            "TransitDemo\nПодтверждение номера телефона:\n7391042\nЕсли вы не запрашивали, игнорируйте.",
+            vec!["7391042"],
+            vec!["7391042"],
+        ),
+        // 9. Банковский шаблон 3-D Secure.
+        (
+            "BankDemo 3-D Secure: 618294 confirms EUR 45.10 on card ****2201. Balance $980.00.",
+            vec!["618294"],
+            vec!["618294"],
+        ),
+        // 10. Код, обёрнутый в одиночные звёздочки (разметка Markdown).
+        (
+            "🔐 StoreDemo: <b>код подтверждения</b> *083412* — не пересылайте сообщение",
+            vec!["083412"],
+            vec!["083412"],
+        ),
     ];
 
     for (body, expected_subs, expected_btns) in positive_cases {
@@ -817,6 +835,10 @@ fn recognizes_extended_contextual_code_phrasings_without_false_positives() {
         "Provide reference 482910 for invoice 918273.",
         "Order 482910 -> confirmed for dispatch.",
         "<#> Welcome to SyncDemo! Your profile is ready.\nAb3Cd5Ef7Gh",
+        "Карта *4321* заблокирована. Код не требуется.",
+        "Ваш номер телефона:\n5550199",
+        "Заказ:\n482910\nДоставка завтра.",
+        "PayDemo card ****3310 balance $1,420.00.",
     ];
 
     for body in negative_cases {

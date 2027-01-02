@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "2.0.0",
   "split": "main",
   "sources": [
     {
@@ -4987,6 +4987,3411 @@
       "category": "negative",
       "source": "synthetic-spec-29",
       "text": "Thanks for contacting MedDemo! We will reply within an hour.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-001",
+      "lang": "ru",
+      "family": "holdout-ru-digital-confirm-tail-4",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Наберите 0074 на экране входа в LumenID.",
+      "matches": [
+        {
+          "byte_start": 17,
+          "byte_end": 21,
+          "substring": "0074",
+          "copy_value": "0074"
+        }
+      ],
+      "expected_buttons": [
+        "0074"
+      ]
+    },
+    {
+      "id": "holdout-002",
+      "lang": "ru",
+      "family": "holdout-ru-digital-guillemets-5",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Для активации профиля KiteCloud укажите проверочный код «48209».",
+      "matches": [
+        {
+          "byte_start": 98,
+          "byte_end": 103,
+          "substring": "48209",
+          "copy_value": "48209"
+        }
+      ],
+      "expected_buttons": [
+        "48209"
+      ]
+    },
+    {
+      "id": "holdout-003",
+      "lang": "ru",
+      "family": "holdout-ru-digital-leading-zero-6",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Одноразовый пароль для смены тарифа TundraTel: 003915. Действует 3 минуты.",
+      "matches": [
+        {
+          "byte_start": 78,
+          "byte_end": 84,
+          "substring": "003915",
+          "copy_value": "003915"
+        }
+      ],
+      "expected_buttons": [
+        "003915"
+      ]
+    },
+    {
+      "id": "holdout-004",
+      "lang": "ru",
+      "family": "holdout-ru-digital-after-newline-7",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Запрос на доступ к архиву AmberMail.\nКод подтверждения:\n0914628",
+      "matches": [
+        {
+          "byte_start": 93,
+          "byte_end": 100,
+          "substring": "0914628",
+          "copy_value": "0914628"
+        }
+      ],
+      "expected_buttons": [
+        "0914628"
+      ]
+    },
+    {
+      "id": "holdout-005",
+      "lang": "ru",
+      "family": "holdout-ru-digital-before-noun-8",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "73019482 — секретное число для подтверждения операции в RiftVault.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 8,
+          "substring": "73019482",
+          "copy_value": "73019482"
+        }
+      ],
+      "expected_buttons": [
+        "73019482"
+      ]
+    },
+    {
+      "id": "holdout-006",
+      "lang": "ru",
+      "family": "holdout-ru-digital-parens-6",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "SolisMarket: подтвердите получение заказа в пункте выдачи кодом (615290).",
+      "matches": [
+        {
+          "byte_start": 109,
+          "byte_end": 115,
+          "substring": "615290",
+          "copy_value": "615290"
+        }
+      ],
+      "expected_buttons": [
+        "615290"
+      ]
+    },
+    {
+      "id": "holdout-007",
+      "lang": "ru",
+      "family": "holdout-ru-digital-brackets-4",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "BorealAir: введите [8042] для завершения регистрации на рейс.",
+      "matches": [
+        {
+          "byte_start": 27,
+          "byte_end": 31,
+          "substring": "8042",
+          "copy_value": "8042"
+        }
+      ],
+      "expected_buttons": [
+        "8042"
+      ]
+    },
+    {
+      "id": "holdout-008",
+      "lang": "ru",
+      "family": "holdout-ru-digital-equals-5",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "DeltaMed портал: одноразовый код=05193, никому не диктуйте его.",
+      "matches": [
+        {
+          "byte_start": 53,
+          "byte_end": 58,
+          "substring": "05193",
+          "copy_value": "05193"
+        }
+      ],
+      "expected_buttons": [
+        "05193"
+      ]
+    },
+    {
+      "id": "holdout-009",
+      "lang": "ru",
+      "family": "holdout-ru-digital-verb-after-6",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Укажите 529401, чтобы привязать резервную почту к ZirconID.",
+      "matches": [
+        {
+          "byte_start": 15,
+          "byte_end": 21,
+          "substring": "529401",
+          "copy_value": "529401"
+        }
+      ],
+      "expected_buttons": [
+        "529401"
+      ]
+    },
+    {
+      "id": "holdout-010",
+      "lang": "ru",
+      "family": "holdout-ru-digital-colon-tail-8",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "Одобрение входа с нового планшета в CinderBox; ваш одноразовый код: 00481927",
+      "matches": [
+        {
+          "byte_start": 115,
+          "byte_end": 123,
+          "substring": "00481927",
+          "copy_value": "00481927"
+        }
+      ],
+      "expected_buttons": [
+        "00481927"
+      ]
+    },
+    {
+      "id": "holdout-011",
+      "lang": "en",
+      "family": "holdout-en-digital-type-in-4",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "Type 0091 into the LumenID prompt to unlock your workspace.",
+      "matches": [
+        {
+          "byte_start": 5,
+          "byte_end": 9,
+          "substring": "0091",
+          "copy_value": "0091"
+        }
+      ],
+      "expected_buttons": [
+        "0091"
+      ]
+    },
+    {
+      "id": "holdout-012",
+      "lang": "en",
+      "family": "holdout-en-digital-single-quotes-5",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "KiteCloud login check: enter '73904' within 5 minutes.",
+      "matches": [
+        {
+          "byte_start": 30,
+          "byte_end": 35,
+          "substring": "73904",
+          "copy_value": "73904"
+        }
+      ],
+      "expected_buttons": [
+        "73904"
+      ]
+    },
+    {
+      "id": "holdout-013",
+      "lang": "en",
+      "family": "holdout-en-digital-leading-zeros-6",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "AmberMail confirmation number is 006418. Keep it private.",
+      "matches": [
+        {
+          "byte_start": 33,
+          "byte_end": 39,
+          "substring": "006418",
+          "copy_value": "006418"
+        }
+      ],
+      "expected_buttons": [
+        "006418"
+      ]
+    },
+    {
+      "id": "holdout-014",
+      "lang": "en",
+      "family": "holdout-en-digital-newline-block-7",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "RiftVault sign-in request received.\nOne-time passcode:\n0841592",
+      "matches": [
+        {
+          "byte_start": 55,
+          "byte_end": 62,
+          "substring": "0841592",
+          "copy_value": "0841592"
+        }
+      ],
+      "expected_buttons": [
+        "0841592"
+      ]
+    },
+    {
+      "id": "holdout-015",
+      "lang": "en",
+      "family": "holdout-en-digital-before-label-8",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "94027165 is your temporary access code for BorealAir.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 8,
+          "substring": "94027165",
+          "copy_value": "94027165"
+        }
+      ],
+      "expected_buttons": [
+        "94027165"
+      ]
+    },
+    {
+      "id": "holdout-016",
+      "lang": "en",
+      "family": "holdout-en-digital-parens-6",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "SolisMarket security check: submit (318406) to approve device pairing.",
+      "matches": [
+        {
+          "byte_start": 36,
+          "byte_end": 42,
+          "substring": "318406",
+          "copy_value": "318406"
+        }
+      ],
+      "expected_buttons": [
+        "318406"
+      ]
+    },
+    {
+      "id": "holdout-017",
+      "lang": "en",
+      "family": "holdout-en-digital-brackets-4",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "DeltaMed patient portal: apply [0427] to finish verification.",
+      "matches": [
+        {
+          "byte_start": 32,
+          "byte_end": 36,
+          "substring": "0427",
+          "copy_value": "0427"
+        }
+      ],
+      "expected_buttons": [
+        "0427"
+      ]
+    },
+    {
+      "id": "holdout-018",
+      "lang": "en",
+      "family": "holdout-en-digital-colon-compact-5",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "ZirconID temporary PIN: 60284. Never read this aloud to callers.",
+      "matches": [
+        {
+          "byte_start": 24,
+          "byte_end": 29,
+          "substring": "60284",
+          "copy_value": "60284"
+        }
+      ],
+      "expected_buttons": [
+        "60284"
+      ]
+    },
+    {
+      "id": "holdout-019",
+      "lang": "en",
+      "family": "holdout-en-digital-after-arrow-6",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "CinderBox 2-step check -> 490173 (valid for one login only).",
+      "matches": [
+        {
+          "byte_start": 26,
+          "byte_end": 32,
+          "substring": "490173",
+          "copy_value": "490173"
+        }
+      ],
+      "expected_buttons": [
+        "490173"
+      ]
+    },
+    {
+      "id": "holdout-020",
+      "lang": "en",
+      "family": "holdout-en-digital-zero-prefixed-8",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "Complete your OnyxDrive key export using passcode 00174926.",
+      "matches": [
+        {
+          "byte_start": 50,
+          "byte_end": 58,
+          "substring": "00174926",
+          "copy_value": "00174926"
+        }
+      ],
+      "expected_buttons": [
+        "00174926"
+      ]
+    },
+    {
+      "id": "holdout-021",
+      "lang": "ru",
+      "family": "holdout-ru-google-tail-check",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Для подтверждения аккаунта укажите проверочный код G-049281.",
+      "matches": [
+        {
+          "byte_start": 98,
+          "byte_end": 104,
+          "substring": "049281",
+          "copy_value": "049281"
+        }
+      ],
+      "expected_buttons": [
+        "049281"
+      ]
+    },
+    {
+      "id": "holdout-022",
+      "lang": "ru",
+      "family": "holdout-ru-google-before-comma",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "G-718304, используйте этот код Google только на доверенном устройстве.",
+      "matches": [
+        {
+          "byte_start": 2,
+          "byte_end": 8,
+          "substring": "718304",
+          "copy_value": "718304"
+        }
+      ],
+      "expected_buttons": [
+        "718304"
+      ]
+    },
+    {
+      "id": "holdout-023",
+      "lang": "ru",
+      "family": "holdout-ru-google-multiline-note",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Запрос восстановления доступа Google.\nВаш код:\nG-002659",
+      "matches": [
+        {
+          "byte_start": 82,
+          "byte_end": 88,
+          "substring": "002659",
+          "copy_value": "002659"
+        }
+      ],
+      "expected_buttons": [
+        "002659"
+      ]
+    },
+    {
+      "id": "holdout-024",
+      "lang": "ru",
+      "family": "holdout-ru-delim-quotes",
+      "category": "google_and_delimited",
+      "source": "sms-ru",
+      "text": "KiteCloud: введите проверочный код «048-912» для входа в консоль.",
+      "matches": [
+        {
+          "byte_start": 58,
+          "byte_end": 65,
+          "substring": "048-912",
+          "copy_value": "048912"
+        }
+      ],
+      "expected_buttons": [
+        "048912"
+      ]
+    },
+    {
+      "id": "holdout-025",
+      "lang": "ru",
+      "family": "holdout-ru-delim-before-verb",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "629-014 — наберите этот одноразовый пароль в приложении HeliosApp.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 7,
+          "substring": "629-014",
+          "copy_value": "629014"
+        }
+      ],
+      "expected_buttons": [
+        "629014"
+      ]
+    },
+    {
+      "id": "holdout-026",
+      "lang": "ru",
+      "family": "holdout-ru-delim-parens-tail",
+      "category": "google_and_delimited",
+      "source": "sms-ru",
+      "text": "Подтверждение смены номера в PolarShop (005-781). Никому не передавайте.",
+      "matches": [
+        {
+          "byte_start": 65,
+          "byte_end": 72,
+          "substring": "005-781",
+          "copy_value": "005781"
+        }
+      ],
+      "expected_buttons": [
+        "005781"
+      ]
+    },
+    {
+      "id": "holdout-027",
+      "lang": "en",
+      "family": "holdout-en-google-inline-mid",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Enter G-083519 on the Google sign-in screen to continue.",
+      "matches": [
+        {
+          "byte_start": 8,
+          "byte_end": 14,
+          "substring": "083519",
+          "copy_value": "083519"
+        }
+      ],
+      "expected_buttons": [
+        "083519"
+      ]
+    },
+    {
+      "id": "holdout-028",
+      "lang": "en",
+      "family": "holdout-en-google-brackets",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Google account recovery key: [G-541092]. Expires in 10 min.",
+      "matches": [
+        {
+          "byte_start": 32,
+          "byte_end": 38,
+          "substring": "541092",
+          "copy_value": "541092"
+        }
+      ],
+      "expected_buttons": [
+        "541092"
+      ]
+    },
+    {
+      "id": "holdout-029",
+      "lang": "en",
+      "family": "holdout-en-google-leading-zero-end",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "If you requested a Google login check, submit G-007416.",
+      "matches": [
+        {
+          "byte_start": 48,
+          "byte_end": 54,
+          "substring": "007416",
+          "copy_value": "007416"
+        }
+      ],
+      "expected_buttons": [
+        "007416"
+      ]
+    },
+    {
+      "id": "holdout-030",
+      "lang": "en",
+      "family": "holdout-en-delim-inline-prompt",
+      "category": "google_and_delimited",
+      "source": "sms-otp-spam-dataset",
+      "text": "HeliosApp: provide 037-845 to verify your new browser session.",
+      "matches": [
+        {
+          "byte_start": 19,
+          "byte_end": 26,
+          "substring": "037-845",
+          "copy_value": "037845"
+        }
+      ],
+      "expected_buttons": [
+        "037845"
+      ]
+    },
+    {
+      "id": "holdout-031",
+      "lang": "en",
+      "family": "holdout-en-delim-parens",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "PolarShop verification passcode (914-062) is valid for 2 minutes.",
+      "matches": [
+        {
+          "byte_start": 33,
+          "byte_end": 40,
+          "substring": "914-062",
+          "copy_value": "914062"
+        }
+      ],
+      "expected_buttons": [
+        "914062"
+      ]
+    },
+    {
+      "id": "holdout-032",
+      "lang": "en",
+      "family": "holdout-en-delim-before-colon",
+      "category": "google_and_delimited",
+      "source": "sms-otp-spam-dataset",
+      "text": "009-318 is the one-time code to unlock your KronoPost locker.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 7,
+          "substring": "009-318",
+          "copy_value": "009318"
+        }
+      ],
+      "expected_buttons": [
+        "009318"
+      ]
+    },
+    {
+      "id": "holdout-033",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-mixed-6",
+      "category": "alphanumeric",
+      "source": "sms-user-consent",
+      "text": "LumenID: одноразовый код подтверждения k9Pm4Z. Срок действия 5 минут.",
+      "matches": [
+        {
+          "byte_start": 66,
+          "byte_end": 72,
+          "substring": "k9Pm4Z",
+          "copy_value": "k9Pm4Z"
+        }
+      ],
+      "expected_buttons": [
+        "k9Pm4Z"
+      ]
+    },
+    {
+      "id": "holdout-034",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-upper-5",
+      "category": "alphanumeric",
+      "source": "sms-ru",
+      "text": "Код авторизации в консоли Mirasoft: 7X4QB.",
+      "matches": [
+        {
+          "byte_start": 58,
+          "byte_end": 63,
+          "substring": "7X4QB",
+          "copy_value": "7X4QB"
+        }
+      ],
+      "expected_buttons": [
+        "7X4QB"
+      ]
+    },
+    {
+      "id": "holdout-035",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-lower-8",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "Для подтверждения входа в RiftVault введите токен otp: 04m8vz2q.",
+      "matches": [
+        {
+          "byte_start": 89,
+          "byte_end": 97,
+          "substring": "04m8vz2q",
+          "copy_value": "04m8vz2q"
+        }
+      ],
+      "expected_buttons": [
+        "04m8vz2q"
+      ]
+    },
+    {
+      "id": "holdout-036",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-short-4-quotes",
+      "category": "alphanumeric",
+      "source": "sms-user-consent",
+      "text": "KronoPost: укажите проверочный код «9aK2» для получения посылки.",
+      "matches": [
+        {
+          "byte_start": 58,
+          "byte_end": 62,
+          "substring": "9aK2",
+          "copy_value": "9aK2"
+        }
+      ],
+      "expected_buttons": [
+        "9aK2"
+      ]
+    },
+    {
+      "id": "holdout-037",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-long-10-newline",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "Подтверждение выпуска ключа ZirconID.\nОдноразовый пароль:\n0Hx92Lm4Qp",
+      "matches": [
+        {
+          "byte_start": 100,
+          "byte_end": 110,
+          "substring": "0Hx92Lm4Qp",
+          "copy_value": "0Hx92Lm4Qp"
+        }
+      ],
+      "expected_buttons": [
+        "0Hx92Lm4Qp"
+      ]
+    },
+    {
+      "id": "holdout-038",
+      "lang": "ru",
+      "family": "holdout-ru-alnum-before-emdash",
+      "category": "alphanumeric",
+      "source": "sms-ru",
+      "text": "W3n8T5c — ваш временный код доступа в кабинет DeltaMed.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 7,
+          "substring": "W3n8T5c",
+          "copy_value": "W3n8T5c"
+        }
+      ],
+      "expected_buttons": [
+        "W3n8T5c"
+      ]
+    },
+    {
+      "id": "holdout-039",
+      "lang": "en",
+      "family": "holdout-en-alnum-mixed-6",
+      "category": "alphanumeric",
+      "source": "sms-user-consent",
+      "text": "LumenID verification token: m4Qx9B. Valid for a single sign-in.",
+      "matches": [
+        {
+          "byte_start": 28,
+          "byte_end": 34,
+          "substring": "m4Qx9B",
+          "copy_value": "m4Qx9B"
+        }
+      ],
+      "expected_buttons": [
+        "m4Qx9B"
+      ]
+    },
+    {
+      "id": "holdout-040",
+      "lang": "en",
+      "family": "holdout-en-alnum-upper-5",
+      "category": "alphanumeric",
+      "source": "sms-otp-spam-dataset",
+      "text": "Mirasoft MFA passcode is 8R2KP. Do not forward this text.",
+      "matches": [
+        {
+          "byte_start": 25,
+          "byte_end": 30,
+          "substring": "8R2KP",
+          "copy_value": "8R2KP"
+        }
+      ],
+      "expected_buttons": [
+        "8R2KP"
+      ]
+    },
+    {
+      "id": "holdout-041",
+      "lang": "en",
+      "family": "holdout-en-alnum-lower-8",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "Use one-time login code 07b3kn9w to confirm your RiftVault session.",
+      "matches": [
+        {
+          "byte_start": 24,
+          "byte_end": 32,
+          "substring": "07b3kn9w",
+          "copy_value": "07b3kn9w"
+        }
+      ],
+      "expected_buttons": [
+        "07b3kn9w"
+      ]
+    },
+    {
+      "id": "holdout-042",
+      "lang": "en",
+      "family": "holdout-en-alnum-short-4-parens",
+      "category": "alphanumeric",
+      "source": "sms-user-consent",
+      "text": "KronoPost pickup verification code (4zN8) expires in 15 min.",
+      "matches": [
+        {
+          "byte_start": 36,
+          "byte_end": 40,
+          "substring": "4zN8",
+          "copy_value": "4zN8"
+        }
+      ],
+      "expected_buttons": [
+        "4zN8"
+      ]
+    },
+    {
+      "id": "holdout-043",
+      "lang": "en",
+      "family": "holdout-en-alnum-long-10-newline",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "ZirconID hardware key enrollment.\nTemporary OTP:\n0Kv83Rp6Tn",
+      "matches": [
+        {
+          "byte_start": 49,
+          "byte_end": 59,
+          "substring": "0Kv83Rp6Tn",
+          "copy_value": "0Kv83Rp6Tn"
+        }
+      ],
+      "expected_buttons": [
+        "0Kv83Rp6Tn"
+      ]
+    },
+    {
+      "id": "holdout-044",
+      "lang": "en",
+      "family": "holdout-en-alnum-before-is",
+      "category": "alphanumeric",
+      "source": "sms-otp-spam-dataset",
+      "text": "H6p2V9d is your DeltaMed one-time confirmation code.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 7,
+          "substring": "H6p2V9d",
+          "copy_value": "H6p2V9d"
+        }
+      ],
+      "expected_buttons": [
+        "H6p2V9d"
+      ]
+    },
+    {
+      "id": "holdout-045",
+      "lang": "ru",
+      "family": "holdout-ru-bank-autopay-mid-code",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "Подключение автоплатежа по счёту *4819: для подтверждения введите 639104. Ежемесячное списание 2 490.00 RUB в пользу QuartzNet, остаток 58 720.15 ₽.",
+      "matches": [
+        {
+          "byte_start": 118,
+          "byte_end": 124,
+          "substring": "639104",
+          "copy_value": "639104"
+        }
+      ],
+      "expected_buttons": [
+        "639104"
+      ]
+    },
+    {
+      "id": "holdout-046",
+      "lang": "ru",
+      "family": "holdout-ru-bank-code-first-noise-after",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "Код 7391 — подтверждение перевода 5 200 ₽ на счёт *8834 от 18.04.2027 14:25. VestaBank.",
+      "matches": [
+        {
+          "byte_start": 7,
+          "byte_end": 11,
+          "substring": "7391",
+          "copy_value": "7391"
+        }
+      ],
+      "expected_buttons": [
+        "7391"
+      ]
+    },
+    {
+      "id": "holdout-047",
+      "lang": "ru",
+      "family": "holdout-ru-bank-phone-sbp",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "VegaPay: перевод по СБП 3 400 ₽ получателю +79000000111, комиссия 0 ₽. Введите одноразовый пароль 590274.",
+      "matches": [
+        {
+          "byte_start": 156,
+          "byte_end": 162,
+          "substring": "590274",
+          "copy_value": "590274"
+        }
+      ],
+      "expected_buttons": [
+        "590274"
+      ]
+    },
+    {
+      "id": "holdout-048",
+      "lang": "ru",
+      "family": "holdout-ru-bank-delim-3ds",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "FjordFin 3DS: списание 89.90 EUR, карта *3095, 19.04.2027 09:12. Проверочный код: 062-841.",
+      "matches": [
+        {
+          "byte_start": 109,
+          "byte_end": 116,
+          "substring": "062-841",
+          "copy_value": "062841"
+        }
+      ],
+      "expected_buttons": [
+        "062841"
+      ]
+    },
+    {
+      "id": "holdout-049",
+      "lang": "ru",
+      "family": "holdout-ru-bank-alnum-wire",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "NordBank Бизнес: платёжное поручение №774910 на сумму 125 000 ₽. Одноразовый код подписи: B7x4K9.",
+      "matches": [
+        {
+          "byte_start": 146,
+          "byte_end": 152,
+          "substring": "B7x4K9",
+          "copy_value": "B7x4K9"
+        }
+      ],
+      "expected_buttons": [
+        "B7x4K9"
+      ]
+    },
+    {
+      "id": "holdout-050",
+      "lang": "ru",
+      "family": "holdout-ru-bank-usd-limit-support",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "VestaBank: увеличение лимита карты *9017 до 2 500 USD. Код: 008145. Если это не вы, звоните 8-800-000-03-33.",
+      "matches": [
+        {
+          "byte_start": 86,
+          "byte_end": 92,
+          "substring": "008145",
+          "copy_value": "008145"
+        }
+      ],
+      "expected_buttons": [
+        "008145"
+      ]
+    },
+    {
+      "id": "holdout-051",
+      "lang": "ru",
+      "family": "holdout-ru-bank-deposit-datetime",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "QuasarPay: открытие вклада 400 000 ₽ под 12.5% до 20.10.2027. Для подписания наберите 8140932.",
+      "matches": [
+        {
+          "byte_start": 128,
+          "byte_end": 135,
+          "substring": "8140932",
+          "copy_value": "8140932"
+        }
+      ],
+      "expected_buttons": [
+        "8140932"
+      ]
+    },
+    {
+      "id": "holdout-052",
+      "lang": "ru",
+      "family": "holdout-ru-bank-card-bind-balance",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "Привязка карты •••• 5289 к сервису PolarShop (удержание 1.00 ₽, доступно 41 200 ₽). Код подтверждения 30948.",
+      "matches": [
+        {
+          "byte_start": 168,
+          "byte_end": 173,
+          "substring": "30948",
+          "copy_value": "30948"
+        }
+      ],
+      "expected_buttons": [
+        "30948"
+      ]
+    },
+    {
+      "id": "holdout-053",
+      "lang": "en",
+      "family": "holdout-en-bank-usd-card-balance",
+      "category": "banking_with_noise",
+      "source": "sms-otp-spam-dataset",
+      "text": "NordBank: $248.50 charge at SolisMarket on card *6142. Bal $3,910.20. Verification code: 059318.",
+      "matches": [
+        {
+          "byte_start": 89,
+          "byte_end": 95,
+          "substring": "059318",
+          "copy_value": "059318"
+        }
+      ],
+      "expected_buttons": [
+        "059318"
+      ]
+    },
+    {
+      "id": "holdout-054",
+      "lang": "en",
+      "family": "holdout-en-bank-code-first-wire",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "Use OTP 8246 to authorize wire of 1,450.00 EUR from acct **8834 on 2027-04-18 14:25. FjordFin.",
+      "matches": [
+        {
+          "byte_start": 8,
+          "byte_end": 12,
+          "substring": "8246",
+          "copy_value": "8246"
+        }
+      ],
+      "expected_buttons": [
+        "8246"
+      ]
+    },
+    {
+      "id": "holdout-055",
+      "lang": "en",
+      "family": "holdout-en-bank-phone-transfer",
+      "category": "banking_with_noise",
+      "source": "sms-otp-spam-dataset",
+      "text": "VegaPay: sending £120.00 to +1-555-0199 (fee £0.00). Enter one-time passcode 471905 to approve.",
+      "matches": [
+        {
+          "byte_start": 79,
+          "byte_end": 85,
+          "substring": "471905",
+          "copy_value": "471905"
+        }
+      ],
+      "expected_buttons": [
+        "471905"
+      ]
+    },
+    {
+      "id": "holdout-056",
+      "lang": "en",
+      "family": "holdout-en-bank-delim-3ds",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "VestaBank 3DS: 64.99 GBP purchase at BorealAir, card ending 3095, 09:12 UTC. Security code: 074-291.",
+      "matches": [
+        {
+          "byte_start": 92,
+          "byte_end": 99,
+          "substring": "074-291",
+          "copy_value": "074291"
+        }
+      ],
+      "expected_buttons": [
+        "074291"
+      ]
+    },
+    {
+      "id": "holdout-057",
+      "lang": "en",
+      "family": "holdout-en-bank-alnum-invoice",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "QuasarPay Treasury: invoice #883210 for $14,200.00. Approval OTP: Q9m4X2.",
+      "matches": [
+        {
+          "byte_start": 66,
+          "byte_end": 72,
+          "substring": "Q9m4X2",
+          "copy_value": "Q9m4X2"
+        }
+      ],
+      "expected_buttons": [
+        "Q9m4X2"
+      ]
+    },
+    {
+      "id": "holdout-058",
+      "lang": "en",
+      "family": "holdout-en-bank-support-line",
+      "category": "banking_with_noise",
+      "source": "sms-otp-spam-dataset",
+      "text": "NordBank: card *9017 online limit change to $5,000. Passcode: 003764. Not you? Call +1 (555) 014-8200.",
+      "matches": [
+        {
+          "byte_start": 62,
+          "byte_end": 68,
+          "substring": "003764",
+          "copy_value": "003764"
+        }
+      ],
+      "expected_buttons": [
+        "003764"
+      ]
+    },
+    {
+      "id": "holdout-059",
+      "lang": "en",
+      "family": "holdout-en-bank-refund-datetime",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "FjordFin: refund authorization of 315.40 EUR on 19/04/2027 at 16:40 for order 552019. Code: 6904182.",
+      "matches": [
+        {
+          "byte_start": 92,
+          "byte_end": 99,
+          "substring": "6904182",
+          "copy_value": "6904182"
+        }
+      ],
+      "expected_buttons": [
+        "6904182"
+      ]
+    },
+    {
+      "id": "holdout-060",
+      "lang": "en",
+      "family": "holdout-en-bank-wallet-link",
+      "category": "banking_with_noise",
+      "source": "sms-otp-spam-dataset",
+      "text": "Adding card •••• 5289 to PolarShop Wallet ($0.00 hold, avail $1,840.00). Confirm with code 28491.",
+      "matches": [
+        {
+          "byte_start": 99,
+          "byte_end": 104,
+          "substring": "28491",
+          "copy_value": "28491"
+        }
+      ],
+      "expected_buttons": [
+        "28491"
+      ]
+    },
+    {
+      "id": "holdout-061",
+      "lang": "ru",
+      "family": "holdout-ru-multi-header-and-body-repeat",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "418592 — одноразовый пароль OrionCloud\nДля завершения входа в личный кабинет укажите 418592 в окне проверки. Срок действия: 3 мин.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 6,
+          "substring": "418592",
+          "copy_value": "418592"
+        },
+        {
+          "byte_start": 143,
+          "byte_end": 149,
+          "substring": "418592",
+          "copy_value": "418592"
+        }
+      ],
+      "expected_buttons": [
+        "418592"
+      ]
+    },
+    {
+      "id": "holdout-062",
+      "lang": "ru",
+      "family": "holdout-ru-multi-delim-and-plain-same",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "LumenID: ваш код 053-819. Если форма не принимает дефис, введите 053819.",
+      "matches": [
+        {
+          "byte_start": 23,
+          "byte_end": 30,
+          "substring": "053-819",
+          "copy_value": "053819"
+        },
+        {
+          "byte_start": 103,
+          "byte_end": 109,
+          "substring": "053819",
+          "copy_value": "053819"
+        }
+      ],
+      "expected_buttons": [
+        "053819"
+      ]
+    },
+    {
+      "id": "holdout-063",
+      "lang": "ru",
+      "family": "holdout-ru-multi-case-sensitive-alnum",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "RiftVault: основной код доступа Kp48Mz, резервный код доступа kp48mz.",
+      "matches": [
+        {
+          "byte_start": 50,
+          "byte_end": 56,
+          "substring": "Kp48Mz",
+          "copy_value": "Kp48Mz"
+        },
+        {
+          "byte_start": 99,
+          "byte_end": 105,
+          "substring": "kp48mz",
+          "copy_value": "kp48mz"
+        }
+      ],
+      "expected_buttons": [
+        "Kp48Mz",
+        "kp48mz"
+      ]
+    },
+    {
+      "id": "holdout-064",
+      "lang": "ru",
+      "family": "holdout-ru-multi-webotp-session-repeat",
+      "category": "multi_or_repeat",
+      "source": "web-otp",
+      "text": "Чтобы завершить привязку браузера в CobaltDesk, укажите 571836.\n\n@login.cobaltdesk.example #571836",
+      "matches": [
+        {
+          "byte_start": 94,
+          "byte_end": 100,
+          "substring": "571836",
+          "copy_value": "571836"
+        },
+        {
+          "byte_start": 130,
+          "byte_end": 136,
+          "substring": "571836",
+          "copy_value": "571836"
+        }
+      ],
+      "expected_buttons": [
+        "571836"
+      ]
+    },
+    {
+      "id": "holdout-065",
+      "lang": "ru",
+      "family": "holdout-ru-multi-google-and-plain-same",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "Код проверки Google: G-614092. Повтор без префикса: 614092.",
+      "matches": [
+        {
+          "byte_start": 34,
+          "byte_end": 40,
+          "substring": "614092",
+          "copy_value": "614092"
+        },
+        {
+          "byte_start": 80,
+          "byte_end": 86,
+          "substring": "614092",
+          "copy_value": "614092"
+        }
+      ],
+      "expected_buttons": [
+        "614092"
+      ]
+    },
+    {
+      "id": "holdout-066",
+      "lang": "ru",
+      "family": "holdout-ru-multi-triple-repeat",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "SolisMarket: код 30751. Повторяем код: 30751. Подтвердите вход кодом 30751.",
+      "matches": [
+        {
+          "byte_start": 20,
+          "byte_end": 25,
+          "substring": "30751",
+          "copy_value": "30751"
+        },
+        {
+          "byte_start": 54,
+          "byte_end": 59,
+          "substring": "30751",
+          "copy_value": "30751"
+        },
+        {
+          "byte_start": 104,
+          "byte_end": 109,
+          "substring": "30751",
+          "copy_value": "30751"
+        }
+      ],
+      "expected_buttons": [
+        "30751"
+      ]
+    },
+    {
+      "id": "holdout-067",
+      "lang": "en",
+      "family": "holdout-en-multi-two-distinct-digital",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "NordBank: login code 0628, transfer approval OTP 915304.",
+      "matches": [
+        {
+          "byte_start": 21,
+          "byte_end": 25,
+          "substring": "0628",
+          "copy_value": "0628"
+        },
+        {
+          "byte_start": 49,
+          "byte_end": 55,
+          "substring": "915304",
+          "copy_value": "915304"
+        }
+      ],
+      "expected_buttons": [
+        "0628",
+        "915304"
+      ]
+    },
+    {
+      "id": "holdout-068",
+      "lang": "en",
+      "family": "holdout-en-multi-delim-and-plain-same",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "LumenID passcode: 084-219. Without hyphen, enter 084219.",
+      "matches": [
+        {
+          "byte_start": 18,
+          "byte_end": 25,
+          "substring": "084-219",
+          "copy_value": "084219"
+        },
+        {
+          "byte_start": 49,
+          "byte_end": 55,
+          "substring": "084219",
+          "copy_value": "084219"
+        }
+      ],
+      "expected_buttons": [
+        "084219"
+      ]
+    },
+    {
+      "id": "holdout-069",
+      "lang": "en",
+      "family": "holdout-en-multi-case-sensitive-alnum",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "RiftVault: primary OTP Tr72Nq, secondary OTP tr72nq.",
+      "matches": [
+        {
+          "byte_start": 23,
+          "byte_end": 29,
+          "substring": "Tr72Nq",
+          "copy_value": "Tr72Nq"
+        },
+        {
+          "byte_start": 45,
+          "byte_end": 51,
+          "substring": "tr72nq",
+          "copy_value": "tr72nq"
+        }
+      ],
+      "expected_buttons": [
+        "Tr72Nq",
+        "tr72nq"
+      ]
+    },
+    {
+      "id": "holdout-070",
+      "lang": "en",
+      "family": "holdout-en-multi-webotp-device-approve",
+      "category": "multi_or_repeat",
+      "source": "web-otp",
+      "text": "CobaltDesk security check: enter 384920 to approve this browser.\n\n@login.cobaltdesk.example #384920",
+      "matches": [
+        {
+          "byte_start": 33,
+          "byte_end": 39,
+          "substring": "384920",
+          "copy_value": "384920"
+        },
+        {
+          "byte_start": 93,
+          "byte_end": 99,
+          "substring": "384920",
+          "copy_value": "384920"
+        }
+      ],
+      "expected_buttons": [
+        "384920"
+      ]
+    },
+    {
+      "id": "holdout-071",
+      "lang": "en",
+      "family": "holdout-en-multi-google-and-plain-same",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "Google sign-in code: G-481905. Repeat without prefix: 481905.",
+      "matches": [
+        {
+          "byte_start": 23,
+          "byte_end": 29,
+          "substring": "481905",
+          "copy_value": "481905"
+        },
+        {
+          "byte_start": 54,
+          "byte_end": 60,
+          "substring": "481905",
+          "copy_value": "481905"
+        }
+      ],
+      "expected_buttons": [
+        "481905"
+      ]
+    },
+    {
+      "id": "holdout-072",
+      "lang": "en",
+      "family": "holdout-en-multi-two-and-repeat",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "SolisMarket: step-1 code 51920, step-2 code A8k4P2. Repeat step-1 code: 51920.",
+      "matches": [
+        {
+          "byte_start": 25,
+          "byte_end": 30,
+          "substring": "51920",
+          "copy_value": "51920"
+        },
+        {
+          "byte_start": 44,
+          "byte_end": 50,
+          "substring": "A8k4P2",
+          "copy_value": "A8k4P2"
+        },
+        {
+          "byte_start": 72,
+          "byte_end": 77,
+          "substring": "51920",
+          "copy_value": "51920"
+        }
+      ],
+      "expected_buttons": [
+        "51920",
+        "A8k4P2"
+      ]
+    },
+    {
+      "id": "holdout-073",
+      "lang": "ru",
+      "family": "holdout-ru-webotp-device-change",
+      "category": "webotp_android_intl",
+      "source": "web-otp",
+      "text": "Запрос на смену доверенного устройства в QuartzBox. Автозаполнение сработает автоматически.\n@my.quartzbox.example #826415",
+      "matches": [
+        {
+          "byte_start": 186,
+          "byte_end": 192,
+          "substring": "826415",
+          "copy_value": "826415"
+        }
+      ],
+      "expected_buttons": [
+        "826415"
+      ]
+    },
+    {
+      "id": "holdout-074",
+      "lang": "ru",
+      "family": "holdout-ru-android-retriever-hash",
+      "category": "webotp_android_intl",
+      "source": "android-sms-retriever",
+      "text": "<#> Ваш код входа в HeliosApp: 618403\nQp9Lm2Xv4Kn",
+      "matches": [
+        {
+          "byte_start": 43,
+          "byte_end": 49,
+          "substring": "618403",
+          "copy_value": "618403"
+        }
+      ],
+      "expected_buttons": [
+        "618403"
+      ]
+    },
+    {
+      "id": "holdout-075",
+      "lang": "ru",
+      "family": "holdout-ru-user-consent-alnum",
+      "category": "webotp_android_intl",
+      "source": "sms-user-consent",
+      "text": "KronoPost: одноразовый пароль 7mR4kX2 для подтверждения номера телефона.",
+      "matches": [
+        {
+          "byte_start": 47,
+          "byte_end": 54,
+          "substring": "7mR4kX2",
+          "copy_value": "7mR4kX2"
+        }
+      ],
+      "expected_buttons": [
+        "7mR4kX2"
+      ]
+    },
+    {
+      "id": "holdout-076",
+      "lang": "ru",
+      "family": "holdout-ru-intl-emoji-surrogates",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "🔐📲 Безопасный вход в OnyxDrive — код: 094815 ✅",
+      "matches": [
+        {
+          "byte_start": 64,
+          "byte_end": 70,
+          "substring": "094815",
+          "copy_value": "094815"
+        }
+      ],
+      "expected_buttons": [
+        "094815"
+      ]
+    },
+    {
+      "id": "holdout-077",
+      "lang": "ru",
+      "family": "holdout-ru-intl-html-plain-text",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "<b>PolarShop</b>: введите код <code>520849</code> на https://polarshop.example/auth",
+      "matches": [
+        {
+          "byte_start": 46,
+          "byte_end": 52,
+          "substring": "520849",
+          "copy_value": "520849"
+        }
+      ],
+      "expected_buttons": [
+        "520849"
+      ]
+    },
+    {
+      "id": "holdout-078",
+      "lang": "ru",
+      "family": "holdout-ru-intl-markdown-nbsp",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "*VegaPay*: одноразовый код `038194` для подтверждения [сессии](https://vegapay.example).",
+      "matches": [
+        {
+          "byte_start": 45,
+          "byte_end": 51,
+          "substring": "038194",
+          "copy_value": "038194"
+        }
+      ],
+      "expected_buttons": [
+        "038194"
+      ]
+    },
+    {
+      "id": "holdout-079",
+      "lang": "en",
+      "family": "holdout-en-webotp-sub-origin",
+      "category": "webotp_android_intl",
+      "source": "web-otp",
+      "text": "Confirm your AmberMail sign-in.\n@id.ambermail.example #082941",
+      "matches": [
+        {
+          "byte_start": 55,
+          "byte_end": 61,
+          "substring": "082941",
+          "copy_value": "082941"
+        }
+      ],
+      "expected_buttons": [
+        "082941"
+      ]
+    },
+    {
+      "id": "holdout-080",
+      "lang": "en",
+      "family": "holdout-en-android-retriever-session-bind",
+      "category": "webotp_android_intl",
+      "source": "android-sms-retriever",
+      "text": "<#> Approve new device pairing for CobaltDesk by entering 294681 in the app.\nKp9Vt3Xw7Lm",
+      "matches": [
+        {
+          "byte_start": 58,
+          "byte_end": 64,
+          "substring": "294681",
+          "copy_value": "294681"
+        }
+      ],
+      "expected_buttons": [
+        "294681"
+      ]
+    },
+    {
+      "id": "holdout-081",
+      "lang": "en",
+      "family": "holdout-en-user-consent-alnum",
+      "category": "webotp_android_intl",
+      "source": "sms-user-consent",
+      "text": "KronoPost: your 7-char one-time code is 5nT8wQ3 for phone check.",
+      "matches": [
+        {
+          "byte_start": 40,
+          "byte_end": 47,
+          "substring": "5nT8wQ3",
+          "copy_value": "5nT8wQ3"
+        }
+      ],
+      "expected_buttons": [
+        "5nT8wQ3"
+      ]
+    },
+    {
+      "id": "holdout-082",
+      "lang": "en",
+      "family": "holdout-en-intl-emoji-surrogates",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "🛡️🔑 OnyxDrive sign-in passcode: 061482 📲",
+      "matches": [
+        {
+          "byte_start": 40,
+          "byte_end": 46,
+          "substring": "061482",
+          "copy_value": "061482"
+        }
+      ],
+      "expected_buttons": [
+        "061482"
+      ]
+    },
+    {
+      "id": "holdout-083",
+      "lang": "en",
+      "family": "holdout-en-intl-html-plain-text",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "<i>PolarShop</i>: submit OTP <span>419703</span> at https://polarshop.example/verify",
+      "matches": [
+        {
+          "byte_start": 35,
+          "byte_end": 41,
+          "substring": "419703",
+          "copy_value": "419703"
+        }
+      ],
+      "expected_buttons": [
+        "419703"
+      ]
+    },
+    {
+      "id": "holdout-084",
+      "lang": "en",
+      "family": "holdout-en-intl-markdown-cyrillic",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "**VegaPay** (Россия/EN): use code `027591` for _login_ check.",
+      "matches": [
+        {
+          "byte_start": 41,
+          "byte_end": 47,
+          "substring": "027591",
+          "copy_value": "027591"
+        }
+      ],
+      "expected_buttons": [
+        "027591"
+      ]
+    },
+    {
+      "id": "holdout-085",
+      "lang": "ru",
+      "family": "holdout-ru-neg-amount-balance-only",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "NordBank: зачисление 45 200.00 ₽ на счёт. Доступный остаток 138 450.75 ₽.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-086",
+      "lang": "ru",
+      "family": "holdout-ru-neg-date-time-visit",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "DeltaMed: напоминаем о приёме 24.05.2027 в 15:30, кабинет 204.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-087",
+      "lang": "ru",
+      "family": "holdout-ru-neg-phone-hotline",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "VestaBank: круглосуточная поддержка доступна по номеру +7 (900) 000-02-22 или 8-800-000-03-33.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-088",
+      "lang": "ru",
+      "family": "holdout-ru-neg-card-mask-statement",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "Выписка по карте 4276 **** 5189 за март 2027 готова в личном кабинете FjordFin.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-089",
+      "lang": "ru",
+      "family": "holdout-ru-neg-order-delivery",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "SolisMarket: заказ №648291 передан курьеру, доставка ожидается с 14:00 до 18:00.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-090",
+      "lang": "ru",
+      "family": "holdout-ru-neg-flight-boarding",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "BorealAir: посадка на рейс BA-4821 начнётся в 08:15, выход 14.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-091",
+      "lang": "ru",
+      "family": "holdout-ru-neg-contract-signed",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "TundraTel: договор №891204 продлён до 31.12.2027, абонентская плата 650 ₽/мес.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-092",
+      "lang": "ru",
+      "family": "holdout-ru-neg-promo-alnum",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "PolarShop: скидка 15% по промокоду VESNA2027 на заказы от 3000 ₽ до воскресенья.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-093",
+      "lang": "ru",
+      "family": "holdout-ru-neg-promo-digits",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "Используйте купон 5000 при оформлении корзины в SolisMarket и получите бесплатную доставку.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-094",
+      "lang": "ru",
+      "family": "holdout-ru-neg-url-with-numbers",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "KronoPost: статус отправления доступен по ссылке https://kronopost.example/track/482910/status.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-095",
+      "lang": "ru",
+      "family": "holdout-ru-neg-android-hash-no-otp",
+      "category": "negative",
+      "source": "android-sms-retriever",
+      "text": "<#> Приложение HeliosApp успешно обновлено до последней версии.\nKw8Tm3Qp9Rz",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-096",
+      "lang": "ru",
+      "family": "holdout-ru-neg-too-short-3",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "LumenID: короткий внутренний код ошибки 404, обратитесь в поддержку.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-097",
+      "lang": "ru",
+      "family": "holdout-ru-neg-too-long-10",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "QuasarPay: номер квитанции для сверки платежа 1234567890 сохранён в архиве.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-098",
+      "lang": "ru",
+      "family": "holdout-ru-neg-trunc-google-5",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "Справочный номер обращения G-12345 зарегистрирован в системе поддержки.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-099",
+      "lang": "ru",
+      "family": "holdout-ru-neg-trunc-delim-2-4",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CinderBox: артикул товара 42-9810 снова появился на складе.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-100",
+      "lang": "ru",
+      "family": "holdout-ru-neg-close-code-expired-no-num",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "RiftVault: срок действия вашего одноразового кода истёк. Запросите новый на сайте.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-101",
+      "lang": "ru",
+      "family": "holdout-ru-neg-close-password-changed",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "AmberMail: пароль от учётной записи успешно изменён 19.04.2027 в 11:20.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-102",
+      "lang": "ru",
+      "family": "holdout-ru-neg-close-bonus-points",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "VegaPay: начислено 1250 бонусных баллов за покупки в апреле. Баланс 4890 баллов.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-103",
+      "lang": "en",
+      "family": "holdout-en-neg-amount-balance-only",
+      "category": "negative",
+      "source": "sms-otp-spam-dataset",
+      "text": "NordBank: direct deposit of $2,450.00 posted. Available balance is $6,120.45.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-104",
+      "lang": "en",
+      "family": "holdout-en-neg-date-time-appt",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "DeltaMed: reminder for your appointment on 24/05/2027 at 15:30 in room 204.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-105",
+      "lang": "en",
+      "family": "holdout-en-neg-phone-hotline",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "VestaBank: reach our 24/7 desk at +1-555-0199 or +44 1632 960123 ext 412.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-106",
+      "lang": "en",
+      "family": "holdout-en-neg-card-mask-statement",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "Your March 2027 statement for card 4276 **** 5189 is ready in FjordFin.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-107",
+      "lang": "en",
+      "family": "holdout-en-neg-order-delivery",
+      "category": "negative",
+      "source": "sms-otp-spam-dataset",
+      "text": "SolisMarket: order #648291 is out for delivery today between 14:00 and 18:00.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-108",
+      "lang": "en",
+      "family": "holdout-en-neg-flight-boarding",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "BorealAir: flight BA-4821 boards at 08:15 from gate 14. Have a pleasant trip.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-109",
+      "lang": "en",
+      "family": "holdout-en-neg-contract-renewal",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "TundraTel: policy #891204 renewed through 2027-12-31 at $29.00/month.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-110",
+      "lang": "en",
+      "family": "holdout-en-neg-promo-alnum",
+      "category": "negative",
+      "source": "sms-otp-spam-dataset",
+      "text": "PolarShop: enjoy 20% off with promo code SPRING2027 on orders over $50.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-111",
+      "lang": "en",
+      "family": "holdout-en-neg-promo-discount",
+      "category": "negative",
+      "source": "sms-otp-spam-dataset",
+      "text": "Flash sale at SolisMarket! Save $2500 on annual enterprise seats this week only.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-112",
+      "lang": "en",
+      "family": "holdout-en-neg-url-with-numbers",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "KronoPost: follow your parcel at https://kronopost.example/track/482910/status.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-113",
+      "lang": "en",
+      "family": "holdout-en-neg-android-hash-no-otp",
+      "category": "negative",
+      "source": "android-sms-retriever",
+      "text": "<#> HeliosApp background sync completed with no errors.\nMn7Pq2Vx9Lk",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-114",
+      "lang": "en",
+      "family": "holdout-en-neg-too-short-3",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "LumenID: status code 503 reported during maintenance window.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-115",
+      "lang": "en",
+      "family": "holdout-en-neg-too-long-10",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "QuasarPay: reference number 9876543210 has been archived in your billing history.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-116",
+      "lang": "en",
+      "family": "holdout-en-neg-trunc-google-7",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "Support case G-1234567 has been assigned to a specialist.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-117",
+      "lang": "en",
+      "family": "holdout-en-neg-trunc-delim-2-3",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CinderBox: catalog item 42-981 is back in stock for shipping.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-118",
+      "lang": "en",
+      "family": "holdout-en-neg-close-code-expired",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "RiftVault: your one-time verification code has expired. Request a new one in the app.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-119",
+      "lang": "en",
+      "family": "holdout-en-neg-close-session-ended",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CobaltDesk security notice: active session in Warsaw region was closed on 2027-06-14 at 18:45 UTC. Review settings if unexpected.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout-120",
+      "lang": "en",
+      "family": "holdout-en-neg-close-plan-renewal",
+      "category": "negative",
+      "source": "sms-otp-spam-dataset",
+      "text": "QuartzBox Plus plan renews automatically on 2027-08-01 for $14.99/month. Manage billing preferences in your profile.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-001",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-voltmail-login-4",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "VoltMail: для входа в почтовый ящик укажите 0492.",
+      "matches": [
+        {
+          "byte_start": 72,
+          "byte_end": 76,
+          "substring": "0492",
+          "copy_value": "0492"
+        }
+      ],
+      "expected_buttons": [
+        "0492"
+      ]
+    },
+    {
+      "id": "holdout2-002",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-cloudtest-leading-code-6",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "738291 — проверочный код личного кабинета CloudTest. Действует 5 минут.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 6,
+          "substring": "738291",
+          "copy_value": "738291"
+        }
+      ],
+      "expected_buttons": [
+        "738291"
+      ]
+    },
+    {
+      "id": "holdout2-003",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-nordshop-signup-5",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Регистрация в NordShop: введите одноразовый код 51904 на странице оформления.",
+      "matches": [
+        {
+          "byte_start": 81,
+          "byte_end": 86,
+          "substring": "51904",
+          "copy_value": "51904"
+        }
+      ],
+      "expected_buttons": [
+        "51904"
+      ]
+    },
+    {
+      "id": "holdout2-004",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-meddemo-brackets-6",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "MedDemo: пароль для доступа к результатам анализов [006418]. Никому его не передавайте.",
+      "matches": [
+        {
+          "byte_start": 88,
+          "byte_end": 94,
+          "substring": "006418",
+          "copy_value": "006418"
+        }
+      ],
+      "expected_buttons": [
+        "006418"
+      ]
+    },
+    {
+      "id": "holdout2-005",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-citybus-multiline-7",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "CityBus\nПодтверждение номера телефона:\n8419205\nЕсли запрос отправили не вы, проигнорируйте сообщение.",
+      "matches": [
+        {
+          "byte_start": 66,
+          "byte_end": 73,
+          "substring": "8419205",
+          "copy_value": "8419205"
+        }
+      ],
+      "expected_buttons": [
+        "8419205"
+      ]
+    },
+    {
+      "id": "holdout2-006",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-postmock-8digit-confirm",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "Для получения отправления в PostMock продиктуйте код подтверждения 00391842.",
+      "matches": [
+        {
+          "byte_start": 118,
+          "byte_end": 126,
+          "substring": "00391842",
+          "copy_value": "00391842"
+        }
+      ],
+      "expected_buttons": [
+        "00391842"
+      ]
+    },
+    {
+      "id": "holdout2-007",
+      "lang": "ru",
+      "family": "holdout2-ru-digital-finlab-quotes-4",
+      "category": "digital",
+      "source": "sms-ru",
+      "text": "Одноразовый пароль «9027» для привязки устройства в FinLab.",
+      "matches": [
+        {
+          "byte_start": 38,
+          "byte_end": 42,
+          "substring": "9027",
+          "copy_value": "9027"
+        }
+      ],
+      "expected_buttons": [
+        "9027"
+      ]
+    },
+    {
+      "id": "holdout2-008",
+      "lang": "en",
+      "family": "holdout2-en-digital-voltmail-signin-4",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "VoltMail sign-in alert: enter 0831 to finish logging in.",
+      "matches": [
+        {
+          "byte_start": 30,
+          "byte_end": 34,
+          "substring": "0831",
+          "copy_value": "0831"
+        }
+      ],
+      "expected_buttons": [
+        "0831"
+      ]
+    },
+    {
+      "id": "holdout2-009",
+      "lang": "en",
+      "family": "holdout2-en-digital-cloudtest-prefix-6",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "619482 is the one-time verification code requested for your CloudTest profile.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 6,
+          "substring": "619482",
+          "copy_value": "619482"
+        }
+      ],
+      "expected_buttons": [
+        "619482"
+      ]
+    },
+    {
+      "id": "holdout2-010",
+      "lang": "en",
+      "family": "holdout2-en-digital-nordshop-5digit-phone",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "Confirm your NordShop phone number with passcode 40295 within 3 minutes.",
+      "matches": [
+        {
+          "byte_start": 49,
+          "byte_end": 54,
+          "substring": "40295",
+          "copy_value": "40295"
+        }
+      ],
+      "expected_buttons": [
+        "40295"
+      ]
+    },
+    {
+      "id": "holdout2-011",
+      "lang": "en",
+      "family": "holdout2-en-digital-meddemo-colon-7",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "MedDemo portal security check. Temporary OTP: 0742916. Keep it confidential.",
+      "matches": [
+        {
+          "byte_start": 46,
+          "byte_end": 53,
+          "substring": "0742916",
+          "copy_value": "0742916"
+        }
+      ],
+      "expected_buttons": [
+        "0742916"
+      ]
+    },
+    {
+      "id": "holdout2-012",
+      "lang": "en",
+      "family": "holdout2-en-digital-citybus-multiline-8",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "CityBus Pass\nVerification code:\n00581934\nDo not forward this SMS to anyone.",
+      "matches": [
+        {
+          "byte_start": 32,
+          "byte_end": 40,
+          "substring": "00581934",
+          "copy_value": "00581934"
+        }
+      ],
+      "expected_buttons": [
+        "00581934"
+      ]
+    },
+    {
+      "id": "holdout2-013",
+      "lang": "en",
+      "family": "holdout2-en-digital-postmock-recovery-6",
+      "category": "digital",
+      "source": "sms-otp-spam-dataset",
+      "text": "PostMock account recovery: use 395104 to reset your password.",
+      "matches": [
+        {
+          "byte_start": 31,
+          "byte_end": 37,
+          "substring": "395104",
+          "copy_value": "395104"
+        }
+      ],
+      "expected_buttons": [
+        "395104"
+      ]
+    },
+    {
+      "id": "holdout2-014",
+      "lang": "en",
+      "family": "holdout2-en-digital-finlab-parens-4",
+      "category": "digital",
+      "source": "synthetic-spec-29",
+      "text": "Use one-time PIN (7160) to authorize your new FinLab session.",
+      "matches": [
+        {
+          "byte_start": 18,
+          "byte_end": 22,
+          "substring": "7160",
+          "copy_value": "7160"
+        }
+      ],
+      "expected_buttons": [
+        "7160"
+      ]
+    },
+    {
+      "id": "holdout2-015",
+      "lang": "ru",
+      "family": "holdout2-ru-google-prefix-recovery",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "G-048291 — ваш одноразовый код подтверждения аккаунта Google.",
+      "matches": [
+        {
+          "byte_start": 2,
+          "byte_end": 8,
+          "substring": "048291",
+          "copy_value": "048291"
+        }
+      ],
+      "expected_buttons": [
+        "048291"
+      ]
+    },
+    {
+      "id": "holdout2-016",
+      "lang": "ru",
+      "family": "holdout2-ru-google-inline-auth",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Для проверки личности в сервисе введите код G-629410. Не сообщайте его третьим лицам.",
+      "matches": [
+        {
+          "byte_start": 83,
+          "byte_end": 89,
+          "substring": "629410",
+          "copy_value": "629410"
+        }
+      ],
+      "expected_buttons": [
+        "629410"
+      ]
+    },
+    {
+      "id": "holdout2-017",
+      "lang": "ru",
+      "family": "holdout2-ru-delimited-cloudtest-dash",
+      "category": "google_and_delimited",
+      "source": "sms-ru",
+      "text": "CloudTest: ваш код доступа 039-481. Введите его в окне авторизации.",
+      "matches": [
+        {
+          "byte_start": 40,
+          "byte_end": 47,
+          "substring": "039-481",
+          "copy_value": "039481"
+        }
+      ],
+      "expected_buttons": [
+        "039481"
+      ]
+    },
+    {
+      "id": "holdout2-018",
+      "lang": "ru",
+      "family": "holdout2-ru-delimited-voltmail-leading",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "842-109 — код двухфакторной проверки VoltMail на 10 минут.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 7,
+          "substring": "842-109",
+          "copy_value": "842109"
+        }
+      ],
+      "expected_buttons": [
+        "842109"
+      ]
+    },
+    {
+      "id": "holdout2-019",
+      "lang": "en",
+      "family": "holdout2-en-google-prefix-account",
+      "category": "google_and_delimited",
+      "source": "sms-otp-spam-dataset",
+      "text": "G-073815 is your Google account verification code. Never share it.",
+      "matches": [
+        {
+          "byte_start": 2,
+          "byte_end": 8,
+          "substring": "073815",
+          "copy_value": "073815"
+        }
+      ],
+      "expected_buttons": [
+        "073815"
+      ]
+    },
+    {
+      "id": "holdout2-020",
+      "lang": "en",
+      "family": "holdout2-en-google-inline-signin",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "Enter G-519284 on the sign-in screen to verify your identity.",
+      "matches": [
+        {
+          "byte_start": 8,
+          "byte_end": 14,
+          "substring": "519284",
+          "copy_value": "519284"
+        }
+      ],
+      "expected_buttons": [
+        "519284"
+      ]
+    },
+    {
+      "id": "holdout2-021",
+      "lang": "en",
+      "family": "holdout2-en-delimited-nordshop-hyphen",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "NordShop: type 064-923 as your login verification code.",
+      "matches": [
+        {
+          "byte_start": 15,
+          "byte_end": 22,
+          "substring": "064-923",
+          "copy_value": "064923"
+        }
+      ],
+      "expected_buttons": [
+        "064923"
+      ]
+    },
+    {
+      "id": "holdout2-022",
+      "lang": "en",
+      "family": "holdout2-en-delimited-paydemo-multiline",
+      "category": "google_and_delimited",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo two-step login\nSecurity code: 715-208\nValid for 5 minutes.",
+      "matches": [
+        {
+          "byte_start": 38,
+          "byte_end": 45,
+          "substring": "715-208",
+          "copy_value": "715208"
+        }
+      ],
+      "expected_buttons": [
+        "715208"
+      ]
+    },
+    {
+      "id": "holdout2-023",
+      "lang": "ru",
+      "family": "holdout2-ru-alnum-cloudtest-6-mixed",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest: одноразовый код входа — K4m9P2. Срок действия 5 мин.",
+      "matches": [
+        {
+          "byte_start": 56,
+          "byte_end": 62,
+          "substring": "K4m9P2",
+          "copy_value": "K4m9P2"
+        }
+      ],
+      "expected_buttons": [
+        "K4m9P2"
+      ]
+    },
+    {
+      "id": "holdout2-024",
+      "lang": "ru",
+      "family": "holdout2-ru-alnum-voltmail-8-upper",
+      "category": "alphanumeric",
+      "source": "sms-ru",
+      "text": "Для активации почты VoltMail введите код подтверждения 8XQ3R7LM.",
+      "matches": [
+        {
+          "byte_start": 95,
+          "byte_end": 103,
+          "substring": "8XQ3R7LM",
+          "copy_value": "8XQ3R7LM"
+        }
+      ],
+      "expected_buttons": [
+        "8XQ3R7LM"
+      ]
+    },
+    {
+      "id": "holdout2-025",
+      "lang": "ru",
+      "family": "holdout2-ru-alnum-finlab-4-short",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "Одноразовый пароль для входа в FinLab: b7W2.",
+      "matches": [
+        {
+          "byte_start": 65,
+          "byte_end": 69,
+          "substring": "b7W2",
+          "copy_value": "b7W2"
+        }
+      ],
+      "expected_buttons": [
+        "b7W2"
+      ]
+    },
+    {
+      "id": "holdout2-026",
+      "lang": "ru",
+      "family": "holdout2-ru-alnum-postmock-10-long",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "PostMock: ваш временный код подтверждения личности Tr92kL48xQ.",
+      "matches": [
+        {
+          "byte_start": 87,
+          "byte_end": 97,
+          "substring": "Tr92kL48xQ",
+          "copy_value": "Tr92kL48xQ"
+        }
+      ],
+      "expected_buttons": [
+        "Tr92kL48xQ"
+      ]
+    },
+    {
+      "id": "holdout2-027",
+      "lang": "en",
+      "family": "holdout2-en-alnum-cloudtest-6-mixed",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest OTP for device verification: N8v3Z1. Do not share.",
+      "matches": [
+        {
+          "byte_start": 39,
+          "byte_end": 45,
+          "substring": "N8v3Z1",
+          "copy_value": "N8v3Z1"
+        }
+      ],
+      "expected_buttons": [
+        "N8v3Z1"
+      ]
+    },
+    {
+      "id": "holdout2-028",
+      "lang": "en",
+      "family": "holdout2-en-alnum-voltmail-5-leading",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "q5M9K is your one-time login passcode for VoltMail.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 5,
+          "substring": "q5M9K",
+          "copy_value": "q5M9K"
+        }
+      ],
+      "expected_buttons": [
+        "q5M9K"
+      ]
+    },
+    {
+      "id": "holdout2-029",
+      "lang": "en",
+      "family": "holdout2-en-alnum-meddemo-8-upper",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "MedDemo verification code: H2P9C4W7. Enter it to unlock your record.",
+      "matches": [
+        {
+          "byte_start": 27,
+          "byte_end": 35,
+          "substring": "H2P9C4W7",
+          "copy_value": "H2P9C4W7"
+        }
+      ],
+      "expected_buttons": [
+        "H2P9C4W7"
+      ]
+    },
+    {
+      "id": "holdout2-030",
+      "lang": "en",
+      "family": "holdout2-en-alnum-nordshop-9-mixed",
+      "category": "alphanumeric",
+      "source": "synthetic-spec-29",
+      "text": "NordShop security check: use temporary OTP 4dF7gH2jK to confirm sign-in.",
+      "matches": [
+        {
+          "byte_start": 43,
+          "byte_end": 52,
+          "substring": "4dF7gH2jK",
+          "copy_value": "4dF7gH2jK"
+        }
+      ],
+      "expected_buttons": [
+        "4dF7gH2jK"
+      ]
+    },
+    {
+      "id": "holdout2-031",
+      "lang": "ru",
+      "family": "holdout2-ru-bank-payment-card-sum-otp",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "BankExample: покупка в NordShop на 3 490 ₽ по карте *6142. Код подтверждения: 0584.",
+      "matches": [
+        {
+          "byte_start": 113,
+          "byte_end": 117,
+          "substring": "0584",
+          "copy_value": "0584"
+        }
+      ],
+      "expected_buttons": [
+        "0584"
+      ]
+    },
+    {
+      "id": "holdout2-032",
+      "lang": "ru",
+      "family": "holdout2-ru-bank-transfer-balance-date",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: перевод 12 500.00 RUB с карты ••3908 от 14.08 в 16:40. Остаток 48 120 ₽. Пароль операции: 917362.",
+      "matches": [
+        {
+          "byte_start": 142,
+          "byte_end": 148,
+          "substring": "917362",
+          "copy_value": "917362"
+        }
+      ],
+      "expected_buttons": [
+        "917362"
+      ]
+    },
+    {
+      "id": "holdout2-033",
+      "lang": "ru",
+      "family": "holdout2-ru-bank-sbp-hotline-noise",
+      "category": "banking_with_noise",
+      "source": "sms-ru",
+      "text": "FinLab: подтвердите платёж 850 руб. (комиссия 0 руб.). Код: 492018. Поддержка: 8-800-555-0100.",
+      "matches": [
+        {
+          "byte_start": 94,
+          "byte_end": 100,
+          "substring": "492018",
+          "copy_value": "492018"
+        }
+      ],
+      "expected_buttons": [
+        "492018"
+      ]
+    },
+    {
+      "id": "holdout2-034",
+      "lang": "ru",
+      "family": "holdout2-ru-bank-3ds-leading-otp",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "004719 — одноразовый пароль BankExample для оплаты $49.99 по карте ****7721. Не сообщайте код даже сотрудникам.",
+      "matches": [
+        {
+          "byte_start": 0,
+          "byte_end": 6,
+          "substring": "004719",
+          "copy_value": "004719"
+        }
+      ],
+      "expected_buttons": [
+        "004719"
+      ]
+    },
+    {
+      "id": "holdout2-035",
+      "lang": "ru",
+      "family": "holdout2-ru-bank-order-and-card-noise",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: заказ #78421 на сумму 2190 ₽, карта *2055. Введите код подтверждения 63851 для завершения оплаты.",
+      "matches": [
+        {
+          "byte_start": 120,
+          "byte_end": 125,
+          "substring": "63851",
+          "copy_value": "63851"
+        }
+      ],
+      "expected_buttons": [
+        "63851"
+      ]
+    },
+    {
+      "id": "holdout2-036",
+      "lang": "en",
+      "family": "holdout2-en-bank-card-usd-purchase",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "BankExample: card *4829 purchase of $124.50 at NordShop. Use OTP 839204 to approve.",
+      "matches": [
+        {
+          "byte_start": 65,
+          "byte_end": 71,
+          "substring": "839204",
+          "copy_value": "839204"
+        }
+      ],
+      "expected_buttons": [
+        "839204"
+      ]
+    },
+    {
+      "id": "holdout2-037",
+      "lang": "en",
+      "family": "holdout2-en-bank-wire-eur-time-noise",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "FinLab transfer of €640.00 from account ••9120 on 09/18 at 11:25. Verification code: 0294.",
+      "matches": [
+        {
+          "byte_start": 91,
+          "byte_end": 95,
+          "substring": "0294",
+          "copy_value": "0294"
+        }
+      ],
+      "expected_buttons": [
+        "0294"
+      ]
+    },
+    {
+      "id": "holdout2-038",
+      "lang": "en",
+      "family": "holdout2-en-bank-paydemo-hotline-balance",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo 3-D Secure: 507193 confirms GBP 78.20 on card ****3310. Balance $1,420.00. Call +1-555-0199 if unauthorized.",
+      "matches": [
+        {
+          "byte_start": 20,
+          "byte_end": 26,
+          "substring": "507193",
+          "copy_value": "507193"
+        }
+      ],
+      "expected_buttons": [
+        "507193"
+      ]
+    },
+    {
+      "id": "holdout2-039",
+      "lang": "en",
+      "family": "holdout2-en-bank-order-ref-noise",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "BankExample: order #551092 for $310.00 using card *8804. Enter security code 41827 to authorize.",
+      "matches": [
+        {
+          "byte_start": 77,
+          "byte_end": 82,
+          "substring": "41827",
+          "copy_value": "41827"
+        }
+      ],
+      "expected_buttons": [
+        "41827"
+      ]
+    },
+    {
+      "id": "holdout2-040",
+      "lang": "en",
+      "family": "holdout2-en-bank-autopay-setup-8digit",
+      "category": "banking_with_noise",
+      "source": "synthetic-spec-29",
+      "text": "FinLab: monthly autopay $19.99 on card *1195 starting 01.10.2027. Confirmation code: 00748291.",
+      "matches": [
+        {
+          "byte_start": 85,
+          "byte_end": 93,
+          "substring": "00748291",
+          "copy_value": "00748291"
+        }
+      ],
+      "expected_buttons": [
+        "00748291"
+      ]
+    },
+    {
+      "id": "holdout2-041",
+      "lang": "ru",
+      "family": "holdout2-ru-multi-repeat-same-digital",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest: ваш код входа 481920. Повторяем код подтверждения: 481920.",
+      "matches": [
+        {
+          "byte_start": 36,
+          "byte_end": 42,
+          "substring": "481920",
+          "copy_value": "481920"
+        },
+        {
+          "byte_start": 98,
+          "byte_end": 104,
+          "substring": "481920",
+          "copy_value": "481920"
+        }
+      ],
+      "expected_buttons": [
+        "481920"
+      ]
+    },
+    {
+      "id": "holdout2-042",
+      "lang": "ru",
+      "family": "holdout2-ru-multi-two-distinct-digital",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "BankExample: код для входа 0318, код для подтверждения перевода 749205.",
+      "matches": [
+        {
+          "byte_start": 38,
+          "byte_end": 42,
+          "substring": "0318",
+          "copy_value": "0318"
+        },
+        {
+          "byte_start": 102,
+          "byte_end": 108,
+          "substring": "749205",
+          "copy_value": "749205"
+        }
+      ],
+      "expected_buttons": [
+        "0318",
+        "749205"
+      ]
+    },
+    {
+      "id": "holdout2-043",
+      "lang": "ru",
+      "family": "holdout2-ru-multi-delimited-and-plain-same",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "VoltMail: код подтверждения 054-712. Если поле не принимает дефис, введите код 054712.",
+      "matches": [
+        {
+          "byte_start": 44,
+          "byte_end": 51,
+          "substring": "054-712",
+          "copy_value": "054712"
+        },
+        {
+          "byte_start": 129,
+          "byte_end": 135,
+          "substring": "054712",
+          "copy_value": "054712"
+        }
+      ],
+      "expected_buttons": [
+        "054712"
+      ]
+    },
+    {
+      "id": "holdout2-044",
+      "lang": "ru",
+      "family": "holdout2-ru-multi-three-with-repeat",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: первый код 2940, второй код 618492. Дублируем первый код: 2940.",
+      "matches": [
+        {
+          "byte_start": 29,
+          "byte_end": 33,
+          "substring": "2940",
+          "copy_value": "2940"
+        },
+        {
+          "byte_start": 55,
+          "byte_end": 61,
+          "substring": "618492",
+          "copy_value": "618492"
+        },
+        {
+          "byte_start": 103,
+          "byte_end": 107,
+          "substring": "2940",
+          "copy_value": "2940"
+        }
+      ],
+      "expected_buttons": [
+        "2940",
+        "618492"
+      ]
+    },
+    {
+      "id": "holdout2-045",
+      "lang": "en",
+      "family": "holdout2-en-multi-repeat-same-digital",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "NordShop: verification code 092841. Repeat code: 092841.",
+      "matches": [
+        {
+          "byte_start": 28,
+          "byte_end": 34,
+          "substring": "092841",
+          "copy_value": "092841"
+        },
+        {
+          "byte_start": 49,
+          "byte_end": 55,
+          "substring": "092841",
+          "copy_value": "092841"
+        }
+      ],
+      "expected_buttons": [
+        "092841"
+      ]
+    },
+    {
+      "id": "holdout2-046",
+      "lang": "en",
+      "family": "holdout2-en-multi-two-distinct-codes",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "FinLab: login OTP 5820, transaction OTP 309417. Keep both private.",
+      "matches": [
+        {
+          "byte_start": 18,
+          "byte_end": 22,
+          "substring": "5820",
+          "copy_value": "5820"
+        },
+        {
+          "byte_start": 40,
+          "byte_end": 46,
+          "substring": "309417",
+          "copy_value": "309417"
+        }
+      ],
+      "expected_buttons": [
+        "5820",
+        "309417"
+      ]
+    },
+    {
+      "id": "holdout2-047",
+      "lang": "en",
+      "family": "holdout2-en-multi-webotp-repeat-body",
+      "category": "multi_or_repeat",
+      "source": "web-otp",
+      "text": "Your VoltMail verification code is 627394.\n\n@auth.example.com #627394",
+      "matches": [
+        {
+          "byte_start": 35,
+          "byte_end": 41,
+          "substring": "627394",
+          "copy_value": "627394"
+        },
+        {
+          "byte_start": 63,
+          "byte_end": 69,
+          "substring": "627394",
+          "copy_value": "627394"
+        }
+      ],
+      "expected_buttons": [
+        "627394"
+      ]
+    },
+    {
+      "id": "holdout2-048",
+      "lang": "en",
+      "family": "holdout2-en-multi-google-and-plain-repeat",
+      "category": "multi_or_repeat",
+      "source": "synthetic-spec-29",
+      "text": "Google verification code: G-418920. Backup entry without prefix: 418920.",
+      "matches": [
+        {
+          "byte_start": 28,
+          "byte_end": 34,
+          "substring": "418920",
+          "copy_value": "418920"
+        },
+        {
+          "byte_start": 65,
+          "byte_end": 71,
+          "substring": "418920",
+          "copy_value": "418920"
+        }
+      ],
+      "expected_buttons": [
+        "418920"
+      ]
+    },
+    {
+      "id": "holdout2-049",
+      "lang": "ru",
+      "family": "holdout2-ru-webotp-domain-only",
+      "category": "webotp_android_intl",
+      "source": "web-otp",
+      "text": "Используйте этот код для входа в личный кабинет.\n\n@id.example.org #084729",
+      "matches": [
+        {
+          "byte_start": 107,
+          "byte_end": 113,
+          "substring": "084729",
+          "copy_value": "084729"
+        }
+      ],
+      "expected_buttons": [
+        "084729"
+      ]
+    },
+    {
+      "id": "holdout2-050",
+      "lang": "ru",
+      "family": "holdout2-ru-android-retriever-hash",
+      "category": "webotp_android_intl",
+      "source": "android-sms-retriever",
+      "text": "<#> Ваш одноразовый код CloudTest: 591847\nQp8mX2vL9nK",
+      "matches": [
+        {
+          "byte_start": 52,
+          "byte_end": 58,
+          "substring": "591847",
+          "copy_value": "591847"
+        }
+      ],
+      "expected_buttons": [
+        "591847"
+      ]
+    },
+    {
+      "id": "holdout2-051",
+      "lang": "ru",
+      "family": "holdout2-ru-emoji-unicode-markup",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "🔐 NordShop: <b>код подтверждения</b> *047219* — не пересылайте сообщение 🚫",
+      "matches": [
+        {
+          "byte_start": 57,
+          "byte_end": 63,
+          "substring": "047219",
+          "copy_value": "047219"
+        }
+      ],
+      "expected_buttons": [
+        "047219"
+      ]
+    },
+    {
+      "id": "holdout2-052",
+      "lang": "ru",
+      "family": "holdout2-ru-user-consent-alnum",
+      "category": "webotp_android_intl",
+      "source": "sms-user-consent",
+      "text": "MedDemo: одноразовый код подтверждения записи W6n8R3.",
+      "matches": [
+        {
+          "byte_start": 79,
+          "byte_end": 85,
+          "substring": "W6n8R3",
+          "copy_value": "W6n8R3"
+        }
+      ],
+      "expected_buttons": [
+        "W6n8R3"
+      ]
+    },
+    {
+      "id": "holdout2-053",
+      "lang": "en",
+      "family": "holdout2-en-webotp-shop-domain",
+      "category": "webotp_android_intl",
+      "source": "web-otp",
+      "text": "Complete your sign-in on shop.example.\n\n@shop.example #730415",
+      "matches": [
+        {
+          "byte_start": 55,
+          "byte_end": 61,
+          "substring": "730415",
+          "copy_value": "730415"
+        }
+      ],
+      "expected_buttons": [
+        "730415"
+      ]
+    },
+    {
+      "id": "holdout2-054",
+      "lang": "en",
+      "family": "holdout2-en-android-retriever-hash",
+      "category": "webotp_android_intl",
+      "source": "android-sms-retriever",
+      "text": "<#> PayDemo verification code: 284910. Valid for 5 minutes.\nZr4tK9bM1wQ",
+      "matches": [
+        {
+          "byte_start": 31,
+          "byte_end": 37,
+          "substring": "284910",
+          "copy_value": "284910"
+        }
+      ],
+      "expected_buttons": [
+        "284910"
+      ]
+    },
+    {
+      "id": "holdout2-055",
+      "lang": "en",
+      "family": "holdout2-en-emoji-unicode-markdown",
+      "category": "webotp_android_intl",
+      "source": "synthetic-spec-29",
+      "text": "🛡️ VoltMail: your security code is `061948` ✅ Expires in 3 min.",
+      "matches": [
+        {
+          "byte_start": 41,
+          "byte_end": 47,
+          "substring": "061948",
+          "copy_value": "061948"
+        }
+      ],
+      "expected_buttons": [
+        "061948"
+      ]
+    },
+    {
+      "id": "holdout2-056",
+      "lang": "en",
+      "family": "holdout2-en-user-consent-4digit",
+      "category": "webotp_android_intl",
+      "source": "sms-user-consent",
+      "text": "CityBus: your one-time verification code is 9402.",
+      "matches": [
+        {
+          "byte_start": 44,
+          "byte_end": 48,
+          "substring": "9402",
+          "copy_value": "9402"
+        }
+      ],
+      "expected_buttons": [
+        "9402"
+      ]
+    },
+    {
+      "id": "holdout2-057",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-balance-debit",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "BankExample: списание 2 450 ₽ в CityBus. Доступный остаток 19 820.40 ₽.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-058",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-card-mask-salary",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: на карту *8391 зачислено 54 000 руб. Баланс карты *8391 обновлён.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-059",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-appointment-date-time",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "MedDemo: напоминаем о приёме 24.09.2027 в 15:30, кабинет 204.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-060",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-phone-numbers",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "NordShop: по вопросам доставки звоните 8-800-555-0100 или пишите на +79000000000.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-061",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-order-parcel-number",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "PostMock: отправление № 492817 прибыло в пункт выдачи. Хранение до 18.10.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-062",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-promo-discount",
+      "category": "negative",
+      "source": "sms-ru",
+      "text": "NordShop: скидка 15% по промокоду NORD2027 до конца недели на shop.example.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-063",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-url-with-digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest: статус вашей заявки доступен по ссылке https://example.com/tickets/619284.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-064",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-android-hash-without-otp",
+      "category": "negative",
+      "source": "android-sms-retriever",
+      "text": "<#> VoltMail: синхронизация устройства завершена успешно.\nLm7pQ3vN8xR",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-065",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-too-short-3digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CityBus: код проверки маршрута 419. Сохраните талон до конца поездки.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-066",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-too-long-10digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "FinLab: идентификатор договора 9482716350 успешно привязан к профилю.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-067",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-truncated-google-5digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "Системный маркер G-48291 не является полным кодом подтверждения.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-068",
+      "lang": "ru",
+      "family": "holdout2-ru-neg-security-alert-no-code",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "VoltMail: выполнен вход с нового устройства. Никому не сообщайте коды подтверждения из SMS.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-069",
+      "lang": "en",
+      "family": "holdout2-en-neg-balance-statement",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "BankExample: $312.40 spent at NordShop. Remaining balance is $2,145.80.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-070",
+      "lang": "en",
+      "family": "holdout2-en-neg-card-mask-refund",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: refund of €45.00 to card ••5412 has been processed.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-071",
+      "lang": "en",
+      "family": "holdout2-en-neg-date-time-maintenance",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest: scheduled maintenance on 11/04/2027 from 02:00 to 04:30 UTC.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-072",
+      "lang": "en",
+      "family": "holdout2-en-neg-support-phone",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "MedDemo: need to reschedule? Call our desk at +1-555-0199 or 555-0100.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-073",
+      "lang": "en",
+      "family": "holdout2-en-neg-order-tracking",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "PostMock: package #839201 is out for delivery today. Signature required.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-074",
+      "lang": "en",
+      "family": "holdout2-en-neg-promo-coupon",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "NordShop: enjoy 20% off your next basket with promo code SAVE2027 at shop.example.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-075",
+      "lang": "en",
+      "family": "holdout2-en-neg-url-with-numeric-id",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "FinLab: review your invoice at https://example.org/invoices/509182 before Friday.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-076",
+      "lang": "en",
+      "family": "holdout2-en-neg-android-hash-no-otp",
+      "category": "negative",
+      "source": "android-sms-retriever",
+      "text": "<#> CityBus: your mobile ticket is now active on this device.\nKt5nW8mP2cV",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-077",
+      "lang": "en",
+      "family": "holdout2-en-neg-too-short-3digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "PostMock: locker door code 708 is only for manual pickup test.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-078",
+      "lang": "en",
+      "family": "holdout2-en-neg-too-long-9digits",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "CloudTest: verification reference number 847291635 has been logged.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-079",
+      "lang": "en",
+      "family": "holdout2-en-neg-truncated-delimited",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "PayDemo: partial code 482-91 was rejected, please request a new SMS.",
+      "matches": [],
+      "expected_buttons": []
+    },
+    {
+      "id": "holdout2-080",
+      "lang": "en",
+      "family": "holdout2-en-neg-login-notice-no-code",
+      "category": "negative",
+      "source": "synthetic-spec-29",
+      "text": "VoltMail: your password was changed successfully. If this was not you, contact support immediately.",
       "matches": [],
       "expected_buttons": []
     }
