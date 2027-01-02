@@ -100,7 +100,12 @@ make changelog-section VERSION=v0.1.0
    `make changelog-section VERSION=vX.Y.Z` (или напрямую через
    `python3 scripts/generate-changelog.py --section vX.Y.Z --output release-notes.md`).
 6. Продвиньте `dev` в `main` отдельным PR с merge commit и поставьте
-   аннотированный тег `vX.Y.Z` на коммит из истории `main`.
+   аннотированный тег `vX.Y.Z` на коммит слияния `dev` в `main` из истории
+   `main`.
+
+Полные ручные шаги выпуска, автоматическая публикация по тегу в GHCR и GitHub
+Releases, проверка результатов и восстановление после сбоя описаны в
+[docs/release.md](docs/release.md).
 
 Однозначный признак служебных изменений (исключаются из журнала):
 
