@@ -41,4 +41,5 @@ ExampleShop · SIM 0012
 - [Архитектура и жизненный цикл SMS](docs/architecture.md)
 - [Контейнер и проверка платформ](docs/container.md)
 - [Локальный стенд HiLink без SIM](docs/local-stand.md)
+- [Коды подтверждения в SMS: форматы, кнопки копирования и ограничения](docs/sms-codes.md)
 - [GitHub Releases](https://github.com/fUS1ONd/modem-sms-forwarder/releases) · [GitHub Issues](https://github.com/fUS1ONd/modem-sms-forwarder/issues) · [Участие в разработке](CONTRIBUTING.md)
