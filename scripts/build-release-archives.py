@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -19,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +28,9 @@ SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 SEMVER_TAG_RE = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 DIGEST_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 IMAGE_REF_RE = re.compile(r"^([^\s@]+)@(sha256:[0-9a-f]{64})$")
+OCI_IMAGE_NAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+)
 SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\s/\\]+)$")
 
 MULTI_ARCH_MEDIA_TYPES = frozenset(
@@ -110,8 +115,10 @@ def expected_archive_names(version: str) -> tuple[str, ...]:
 
 def validate_image_name(image: str) -> str:
     value = image.strip()
-    if not value or any(ch.isspace() for ch in value):
-        raise ReleaseArchiveError("Некорректное имя образа: пустая строка или пробелы")
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ReleaseArchiveError("Некорректное имя образа: пустая строка, пробелы или управляющие символы")
+    if value.startswith("-"):
+        raise ReleaseArchiveError("Некорректное имя образа: имя не должно начинаться с '-'")
     if "@" in value:
         raise ReleaseArchiveError(
             "Параметр --image не должен содержать digest (@sha256:...); используйте --digest или --image-ref"
@@ -121,6 +128,10 @@ def validate_image_name(image: str) -> str:
     if last_colon > last_slash:
         raise ReleaseArchiveError(
             "Параметр --image не должен содержать тег; передайте репозиторий образа и digest отдельно"
+        )
+    if not OCI_IMAGE_NAME_RE.fullmatch(value):
+        raise ReleaseArchiveError(
+            f"Некорректное имя OCI-репозитория образа: {value!r}"
         )
     return value
 
@@ -228,6 +239,7 @@ def run_command(
     *,
     cwd: Path | None = None,
     text: bool = True,
+    timeout: float = 120,
 ) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
@@ -236,7 +248,12 @@ def run_command(
             text=text,
             capture_output=True,
             check=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseArchiveError(
+            f"Превышено время ожидания команды '{cmd[0]}' ({timeout} с)"
+        ) from exc
     except OSError as exc:
         raise ReleaseArchiveError(f"Не удалось запустить команду '{cmd[0]}': {exc}") from exc
 
@@ -257,7 +274,7 @@ def parse_multi_arch_index(raw_bytes: bytes, expected_digest: str) -> dict[str, 
         raise ReleaseArchiveError("Манифест индекса образа должен быть JSON-объектом")
 
     media_type = payload.get("mediaType")
-    if media_type not in MULTI_ARCH_MEDIA_TYPES:
+    if media_type is not None and media_type not in MULTI_ARCH_MEDIA_TYPES:
         raise ReleaseArchiveError(
             f"Ожидался multi-arch индекс (OCI index / Docker manifest list), получен mediaType={media_type!r}"
         )
@@ -319,7 +336,11 @@ def validate_regular_nonempty_file(path: Path, label: str) -> None:
         raise ReleaseArchiveError(f"Файл {label} пуст")
 
 
-def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
+def extract_from_registry(
+    spec: ArchiveSpec,
+    work_dir: Path,
+    platform_refs: dict[str, str] | None = None,
+) -> dict[str, Path]:
     if not spec.image:
         raise ReleaseArchiveError("Для извлечения из реестра необходимо указать --image или --image-ref")
 
@@ -327,6 +348,7 @@ def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
     inspect_proc = run_command(
         ["docker", "buildx", "imagetools", "inspect", "--raw", image_ref],
         text=False,
+        timeout=120,
     )
     if inspect_proc.returncode != 0:
         detail = inspect_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -341,7 +363,8 @@ def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
         platform_ref = f"{spec.image}@{platforms[arch]}"
         platform_flag = f"linux/{arch}"
         pull_proc = run_command(
-            ["docker", "pull", "--platform", platform_flag, platform_ref]
+            ["docker", "pull", "--platform", platform_flag, platform_ref],
+            timeout=300,
         )
         if pull_proc.returncode != 0:
             raise ReleaseArchiveError(
@@ -351,7 +374,8 @@ def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
         container_id = ""
         try:
             create_proc = run_command(
-                ["docker", "create", "--platform", platform_flag, platform_ref]
+                ["docker", "create", "--platform", platform_flag, platform_ref],
+                timeout=120,
             )
             if create_proc.returncode != 0:
                 raise ReleaseArchiveError(
@@ -366,7 +390,8 @@ def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
             dest = work_dir / f"extracted-{arch}" / PROJECT_NAME
             dest.parent.mkdir(parents=True, exist_ok=True)
             cp_proc = run_command(
-                ["docker", "cp", f"{container_id}:{BINARY_CONTAINER_PATH}", str(dest)]
+                ["docker", "cp", f"{container_id}:{BINARY_CONTAINER_PATH}", str(dest)],
+                timeout=120,
             )
             if cp_proc.returncode != 0:
                 raise ReleaseArchiveError(
@@ -374,9 +399,14 @@ def extract_from_registry(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
                 )
             validate_regular_nonempty_file(dest, f"бинарника ({platform_flag})")
             extracted[arch] = dest
+            if platform_refs is not None:
+                platform_refs[arch] = platform_ref
         finally:
             if container_id:
-                run_command(["docker", "rm", "-f", container_id])
+                try:
+                    run_command(["docker", "rm", "-f", container_id], timeout=60)
+                except ReleaseArchiveError:
+                    pass
 
     return extracted
 
@@ -399,9 +429,19 @@ def read_oci_blob(layout_dir: Path, digest: str, label: str) -> bytes:
 
 def normalize_tar_path(name: str) -> str:
     cleaned = name.replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.strip("/")
+    parts = [part for part in cleaned.split("/") if part and part != "."]
+    return "/".join(parts)
+
+
+def _decompress_layer_if_gzip(layer_bytes: bytes, platform_label: str, idx: int) -> bytes:
+    if layer_bytes.startswith(b"\x1f\x8b"):
+        try:
+            return gzip.decompress(layer_bytes)
+        except (EOFError, OSError, zlib.error) as exc:
+            raise ReleaseArchiveError(
+                f"Повреждённый или усечённый gzip-слой #{idx} ({platform_label}): {exc}"
+            ) from exc
+    return layer_bytes
 
 
 def extract_binary_from_oci_layers(
@@ -412,7 +452,11 @@ def extract_binary_from_oci_layers(
 ) -> None:
     target_rel = BINARY_CONTAINER_PATH.lstrip("/")
     target_parts = target_rel.split("/")
+    parent_prefixes = {
+        "/".join(target_parts[:depth]) for depth in range(1, len(target_parts))
+    }
     current_data: bytes | None = None
+    target_non_reg = False
 
     for idx, layer in enumerate(layers):
         if not isinstance(layer, dict):
@@ -427,9 +471,12 @@ def extract_binary_from_oci_layers(
         layer_bytes = read_oci_blob(
             layout_dir, layer_digest, f"слоя #{idx} ({platform_label})"
         )
+        tar_bytes = _decompress_layer_if_gzip(layer_bytes, platform_label, idx)
         try:
-            with tarfile.open(fileobj=io.BytesIO(layer_bytes), mode="r:*") as tf:
-                for member in tf.getmembers():
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+                members = tf.getmembers()
+                parsed_members: list[tuple[tarfile.TarInfo, str, list[str]]] = []
+                for member in members:
                     rel = normalize_tar_path(member.name)
                     if not rel:
                         continue
@@ -438,35 +485,51 @@ def extract_binary_from_oci_layers(
                         raise ReleaseArchiveError(
                             f"Небезопасный путь в слое #{idx} ({platform_label}): {member.name}"
                         )
-                    # Учитываем OCI whiteout для удаления или перезаписи родительских каталогов.
+                    parsed_members.append((member, rel, parts))
+
+                # По спецификации OCI whiteout-маркеры применяются только к состоянию предыдущих слоёв.
+                for _member, _rel, parts in parsed_members:
                     name_base = parts[-1]
                     dir_parts = parts[:-1]
                     if name_base == ".wh..wh..opq":
                         if len(dir_parts) <= len(target_parts) and target_parts[: len(dir_parts)] == dir_parts:
                             current_data = None
-                        continue
-                    if name_base.startswith(".wh."):
+                            target_non_reg = False
+                    elif name_base.startswith(".wh."):
                         removed_parts = dir_parts + [name_base[4:]]
                         if len(removed_parts) <= len(target_parts) and target_parts[: len(removed_parts)] == removed_parts:
                             current_data = None
-                        continue
+                            target_non_reg = False
 
+                for member, rel, parts in parsed_members:
+                    name_base = parts[-1]
+                    if name_base == ".wh..wh..opq" or name_base.startswith(".wh."):
+                        continue
+                    if rel in parent_prefixes and not member.isdir():
+                        current_data = None
+                        target_non_reg = False
+                        continue
                     if rel == target_rel:
                         if not member.isreg():
-                            raise ReleaseArchiveError(
-                                f"Путь {BINARY_CONTAINER_PATH} в образе {platform_label} не является обычным файлом"
-                            )
+                            current_data = None
+                            target_non_reg = True
+                            continue
                         extracted_stream = tf.extractfile(member)
                         if extracted_stream is None:
                             raise ReleaseArchiveError(
                                 f"Не удалось прочитать {BINARY_CONTAINER_PATH} из слоя #{idx} ({platform_label})"
                             )
                         current_data = extracted_stream.read()
-        except tarfile.TarError as exc:
+                        target_non_reg = False
+        except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
             raise ReleaseArchiveError(
                 f"Не удалось распаковать слой #{idx} ({platform_label}): {exc}"
             ) from exc
 
+    if target_non_reg:
+        raise ReleaseArchiveError(
+            f"Путь {BINARY_CONTAINER_PATH} в образе {platform_label} не является обычным файлом"
+        )
     if current_data is None:
         raise ReleaseArchiveError(
             f"В образе {platform_label} не найден файл {BINARY_CONTAINER_PATH}"
@@ -528,10 +591,14 @@ def extract_from_oci_layout(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path
     return extracted
 
 
-def extract_binaries(spec: ArchiveSpec, work_dir: Path) -> dict[str, Path]:
+def extract_binaries(
+    spec: ArchiveSpec,
+    work_dir: Path,
+    platform_refs: dict[str, str] | None = None,
+) -> dict[str, Path]:
     if spec.oci_layout is not None:
         return extract_from_oci_layout(spec, work_dir)
-    return extract_from_registry(spec, work_dir)
+    return extract_from_registry(spec, work_dir, platform_refs=platform_refs)
 
 
 def load_source_files(repo_root: Path) -> dict[str, bytes]:
@@ -617,7 +684,16 @@ def build_kit(
 def verify_checksums(kit_dir: Path, version: str) -> None:
     sums_path = kit_dir / "SHA256SUMS"
     validate_regular_nonempty_file(sums_path, "SHA256SUMS")
-    content = sums_path.read_text(encoding="utf-8")
+    try:
+        content = sums_path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ReleaseArchiveError(
+            f"Не удалось прочитать SHA256SUMS как UTF-8: {exc}"
+        ) from exc
+    if "\r" in content:
+        raise ReleaseArchiveError(
+            "SHA256SUMS содержит недопустимые переводы строк CRLF (ожидается LF)"
+        )
     lines = content.splitlines()
     if len(lines) != 4:
         raise ReleaseArchiveError(
@@ -653,7 +729,7 @@ def verify_checksums(kit_dir: Path, version: str) -> None:
 
     sha256sum_bin = shutil.which("sha256sum")
     if sha256sum_bin:
-        proc = run_command([sha256sum_bin, "-c", "SHA256SUMS"], cwd=kit_dir)
+        proc = run_command([sha256sum_bin, "-c", "SHA256SUMS"], cwd=kit_dir, timeout=60)
         if proc.returncode != 0:
             raise ReleaseArchiveError(
                 f"Проверка sha256sum -c SHA256SUMS не прошла: {proc.stderr.strip() or proc.stdout.strip()}"
@@ -688,7 +764,9 @@ def _validate_archive_entry_path(raw_name: str, root_name: str, archive_name: st
 def inspect_tar_archive(archive_path: Path, root_name: str) -> None:
     seen_files: set[str] = set()
     try:
-        with tarfile.open(archive_path, mode="r:gz") as tf:
+        with gzip.open(archive_path, mode="rb") as gz_handle:
+            tar_bytes = gz_handle.read()
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             for member in tf.getmembers():
                 stripped, _ = _validate_archive_entry_path(
                     member.name, root_name, archive_path.name
@@ -724,7 +802,7 @@ def inspect_tar_archive(archive_path: Path, root_name: str) -> None:
                         f"ожидалось {oct(expected_mode)}, получено {oct(actual_mode)}"
                     )
                 seen_files.add(rel)
-    except tarfile.TarError as exc:
+    except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
         raise ReleaseArchiveError(
             f"Не удалось прочитать tar.gz архив {archive_path.name}: {exc}"
         ) from exc
@@ -811,23 +889,123 @@ def verify_elf_header(binary_path: Path, arch: str) -> None:
         )
 
 
-def run_target_binary(binary_path: Path, arch: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+QEMU_USER_BINARIES = {
+    "arm64": ("qemu-aarch64", "qemu-aarch64-static"),
+    "amd64": ("qemu-x86_64", "qemu-x86_64-static"),
+}
+QEMU_SYSROOTS = {
+    "arm64": "/usr/aarch64-linux-gnu",
+    "amd64": "/usr/x86_64-linux-gnu",
+}
+
+
+def detect_host_arch() -> str | None:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "amd64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    return None
+
+
+def _run_subprocess_safe(cmd: list[str], timeout: float, label: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseArchiveError(
+            f"Превышено время ожидания запуска {label} ({timeout} с)"
+        ) from exc
+    except OSError as exc:
+        raise ReleaseArchiveError(f"Не удалось запустить {label}: {exc}") from exc
+
+
+def run_target_binary(
+    binary_path: Path,
+    arch: str,
+    args: list[str],
+    *,
+    platform_image_ref: str | None = None,
+    unpack_dir: Path | None = None,
+    root_name: str | None = None,
+    secrets_file: Path | None = None,
+    timeout: float = 30,
+) -> subprocess.CompletedProcess[str]:
+    host_arch = detect_host_arch()
+    if host_arch != arch and platform_image_ref and unpack_dir and root_name:
+        # Динамически слинкованный бинарник чужой архитектуры запускаем внутри её образа под QEMU,
+        # используя распакованный из архива файл.
+        container_args: list[str] = []
+        volumes = ["-v", f"{unpack_dir}:/unpack:ro"]
+        idx = 0
+        while idx < len(args):
+            token = args[idx]
+            if token == "--config" and idx + 1 < len(args):
+                container_args.extend(["--config", f"/unpack/{root_name}/config.example.toml"])
+                idx += 2
+                continue
+            if token == "--secrets-file" and idx + 1 < len(args):
+                target_secrets = secrets_file or Path(args[idx + 1])
+                volumes.extend(["-v", f"{target_secrets}:/run/secrets.env:ro"])
+                container_args.extend(["--secrets-file", "/run/secrets.env"])
+                idx += 2
+                continue
+            container_args.append(token)
+            idx += 1
+
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--platform",
+            f"linux/{arch}",
+            "--network",
+            "none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--entrypoint",
+            f"/unpack/{root_name}/{PROJECT_NAME}",
+            *volumes,
+            platform_image_ref,
+            *container_args,
+        ]
+        return _run_subprocess_safe(docker_cmd, timeout, f"linux/{arch} через docker/QEMU")
+
     cmd = [str(binary_path), *args]
     try:
-        return subprocess.run(cmd, text=True, capture_output=True, check=False)
+        return subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseArchiveError(
+            f"Превышено время ожидания бинарника для linux/{arch} ({timeout} с)"
+        ) from exc
     except OSError as exc:
-        if arch == "arm64" and exc.errno == errno.ENOEXEC:
-            qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+        if exc.errno == errno.ENOEXEC and arch in QEMU_USER_BINARIES:
+            qemu = None
+            for candidate in QEMU_USER_BINARIES[arch]:
+                qemu = shutil.which(candidate)
+                if qemu:
+                    break
             if not qemu:
                 raise ReleaseArchiveError(
-                    "Не удалось запустить arm64-бинарник: нет binfmt_misc и не найден qemu-aarch64"
+                    f"Не удалось запустить {arch}-бинарник: нет binfmt_misc и не найден {QEMU_USER_BINARIES[arch][0]}"
                 ) from exc
-            return subprocess.run(
-                [qemu, str(binary_path), *args],
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+            qemu_cmd = [qemu]
+            sysroot = QEMU_SYSROOTS.get(arch)
+            if sysroot and not os.environ.get("QEMU_LD_PREFIX") and Path(sysroot).is_dir():
+                qemu_cmd.extend(["-L", sysroot])
+            qemu_cmd.extend([str(binary_path), *args])
+            return _run_subprocess_safe(qemu_cmd, timeout, f"linux/{arch} через {qemu}")
         raise ReleaseArchiveError(
             f"Не удалось запустить бинарник для linux/{arch}: {exc}"
         ) from exc
@@ -841,6 +1019,8 @@ def verify_unpacked_tree(
     expected_files: dict[str, bytes],
     expected_binary_version: str,
     secrets_temp_path: Path,
+    *,
+    platform_image_ref: str | None = None,
 ) -> None:
     top_entries = list(unpack_dir.iterdir())
     if len(top_entries) != 1 or top_entries[0].name != root_name:
@@ -893,7 +1073,17 @@ def verify_unpacked_tree(
     binary_path = root_dir / PROJECT_NAME
     verify_elf_header(binary_path, arch)
 
-    version_proc = run_target_binary(binary_path, arch, ["--version"])
+    runner_kwargs: dict = {}
+    if platform_image_ref is not None:
+        os.chmod(unpack_dir, 0o755)
+        runner_kwargs = {
+            "platform_image_ref": platform_image_ref,
+            "unpack_dir": unpack_dir,
+            "root_name": root_name,
+            "secrets_file": secrets_temp_path,
+        }
+
+    version_proc = run_target_binary(binary_path, arch, ["--version"], **runner_kwargs)
     expected_version_output = f"{PROJECT_NAME} {expected_binary_version}"
     if version_proc.returncode != 0:
         raise ReleaseArchiveError(
@@ -918,6 +1108,7 @@ def verify_unpacked_tree(
             "--secrets-file",
             str(secrets_temp_path),
         ],
+        **runner_kwargs,
     )
     if check_proc.returncode != 0:
         raise ReleaseArchiveError(
@@ -932,9 +1123,25 @@ def verify_kit(
     binaries: dict[str, Path],
     source_files: dict[str, bytes],
     work_dir: Path,
+    *,
+    platform_refs: dict[str, str] | None = None,
 ) -> None:
     if not kit_dir.is_dir():
         raise ReleaseArchiveError(f"Каталог комплекта не найден: {kit_dir}")
+
+    expected_kit_entries = {*expected_archive_names(spec.version), "SHA256SUMS"}
+    actual_kit_entries = {entry.name for entry in kit_dir.iterdir()}
+    if actual_kit_entries != expected_kit_entries:
+        extra = sorted(actual_kit_entries - expected_kit_entries)
+        missing = sorted(expected_kit_entries - actual_kit_entries)
+        parts: list[str] = []
+        if missing:
+            parts.append(f"отсутствуют: {', '.join(missing)}")
+        if extra:
+            parts.append(f"лишние: {', '.join(extra)}")
+        raise ReleaseArchiveError(
+            f"Неверный состав каталога комплекта ({'; '.join(parts)})"
+        )
 
     verify_checksums(kit_dir, spec.version)
 
@@ -945,6 +1152,7 @@ def verify_kit(
     for arch in TARGET_ARCHES:
         root_name = archive_root_name(spec.version, arch)
         expected_files = {PROJECT_NAME: binaries[arch].read_bytes(), **source_files}
+        platform_image_ref = platform_refs.get(arch) if platform_refs else None
 
         for fmt in ARCHIVE_FORMATS:
             name = archive_filename(spec.version, arch, fmt)
@@ -954,14 +1162,20 @@ def verify_kit(
 
             if fmt == "tar.gz":
                 inspect_tar_archive(archive_path, root_name)
-                proc = run_command(["tar", "-xzf", str(archive_path), "-C", str(unpack_dir)])
+                proc = run_command(
+                    ["tar", "-xzf", str(archive_path), "-C", str(unpack_dir)],
+                    timeout=60,
+                )
                 if proc.returncode != 0:
                     raise ReleaseArchiveError(
                         f"Ошибка распаковки {name} командой tar: {proc.stderr.strip()}"
                     )
             else:
                 inspect_zip_archive(archive_path, root_name)
-                proc = run_command(["unzip", "-q", str(archive_path), "-d", str(unpack_dir)])
+                proc = run_command(
+                    ["unzip", "-q", str(archive_path), "-d", str(unpack_dir)],
+                    timeout=60,
+                )
                 if proc.returncode != 0:
                     raise ReleaseArchiveError(
                         f"Ошибка распаковки {name} командой unzip: {proc.stderr.strip()}"
@@ -975,32 +1189,89 @@ def verify_kit(
                 expected_files=expected_files,
                 expected_binary_version=spec.expected_binary_version,
                 secrets_temp_path=secrets_temp,
+                platform_image_ref=platform_image_ref,
             )
 
 
 def publish_kit_atomically(kit_dir: Path, output_dir: Path, version: str) -> None:
     artifact_names = [*expected_archive_names(version), "SHA256SUMS"]
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ReleaseArchiveError(
-            f"Целевой путь --output-dir существует и не является каталогом: {output_dir}"
-        )
-
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = Path(
-        tempfile.mkdtemp(dir=str(output_dir.parent), prefix=".release-archives-stage-")
-    )
     try:
+        output_stat = os.lstat(output_dir)
+    except FileNotFoundError:
+        output_stat = None
+    except OSError as exc:
+        raise ReleaseArchiveError(
+            f"Не удалось проверить целевой каталог --output-dir {output_dir}: {exc}"
+        ) from exc
+
+    if output_stat is not None:
+        if stat.S_ISLNK(output_stat.st_mode):
+            raise ReleaseArchiveError(
+                f"Целевой путь --output-dir не должен быть символической ссылкой: {output_dir}"
+            )
+        if not stat.S_ISDIR(output_stat.st_mode):
+            raise ReleaseArchiveError(
+                f"Целевой путь --output-dir существует и не является каталогом: {output_dir}"
+            )
+
+    if output_stat is None:
+        staging_dir: Path | None = None
+        try:
+            output_dir.parent.mkdir(parents=True, exist_ok=True)
+            staging_dir = Path(
+                tempfile.mkdtemp(dir=str(output_dir.parent), prefix=".release-archives-stage-")
+            )
+            for name in artifact_names:
+                shutil.copy2(kit_dir / name, staging_dir / name)
+            os.chmod(staging_dir, 0o755)
+            os.replace(staging_dir, output_dir)
+            staging_dir = None
+        except OSError as exc:
+            raise ReleaseArchiveError(
+                f"Не удалось атомарно сохранить комплект в {output_dir}: {exc}"
+            ) from exc
+        finally:
+            if staging_dir is not None and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        return
+
+    staging_dir = None
+    replaced: list[str] = []
+    existed_before: set[str] = set()
+    try:
+        staging_dir = Path(
+            tempfile.mkdtemp(dir=str(output_dir), prefix=".release-archives-stage-")
+        )
+        backup_dir = staging_dir / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
         for name in artifact_names:
             shutil.copy2(kit_dir / name, staging_dir / name)
-
-        if not output_dir.exists():
-            os.replace(staging_dir, output_dir)
-            return
+            target = output_dir / name
+            if target.exists() or target.is_symlink():
+                existed_before.add(name)
+                shutil.copy2(target, backup_dir / name)
 
         for name in artifact_names:
             os.replace(staging_dir / name, output_dir / name)
+            replaced.append(name)
+    except OSError as exc:
+        if staging_dir is not None:
+            backup_dir = staging_dir / "backup"
+            for name in reversed(replaced):
+                target = output_dir / name
+                try:
+                    if name in existed_before and (backup_dir / name).exists():
+                        os.replace(backup_dir / name, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        raise ReleaseArchiveError(
+            f"Не удалось атомарно обновить комплект в {output_dir}: {exc}"
+        ) from exc
     finally:
-        if staging_dir.exists():
+        if staging_dir is not None and staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
@@ -1008,14 +1279,29 @@ def execute(spec: ArchiveSpec) -> None:
     source_files = load_source_files(spec.repo_root)
     with tempfile.TemporaryDirectory(prefix="msf-release-archives-") as tmp:
         work_dir = Path(tmp)
-        binaries = extract_binaries(spec, work_dir)
+        platform_refs: dict[str, str] = {}
+        binaries = extract_binaries(spec, work_dir, platform_refs=platform_refs)
         if spec.verify_only:
-            verify_kit(spec, spec.output_dir, binaries, source_files, work_dir)
+            verify_kit(
+                spec,
+                spec.output_dir,
+                binaries,
+                source_files,
+                work_dir,
+                platform_refs=platform_refs,
+            )
             return
 
         kit_dir = work_dir / "kit"
         build_kit(spec, kit_dir, binaries, source_files)
-        verify_kit(spec, kit_dir, binaries, source_files, work_dir)
+        verify_kit(
+            spec,
+            kit_dir,
+            binaries,
+            source_files,
+            work_dir,
+            platform_refs=platform_refs,
+        )
         publish_kit_atomically(kit_dir, spec.output_dir, spec.version)
 
 

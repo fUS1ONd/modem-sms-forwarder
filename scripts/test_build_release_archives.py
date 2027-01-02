@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -339,6 +340,16 @@ class TestArgumentValidation(unittest.TestCase):
                 ]
             )
 
+    def test_validate_image_name_rejects_leading_dash_and_accepts_port(self) -> None:
+        self.assertEqual(
+            MOD.validate_image_name("localhost:5000/fus1ond/modem-sms-forwarder"),
+            "localhost:5000/fus1ond/modem-sms-forwarder",
+        )
+        for bad_name in ("-flag", "--output=/tmp/x", "ghcr.io/a b/c", "ghcr.io/repo\nbad"):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(MOD.ReleaseArchiveError):
+                    MOD.validate_image_name(bad_name)
+
 
 class TestIndexParsing(unittest.TestCase):
     def test_parses_oci_and_docker_list_ignoring_attestation(self) -> None:
@@ -431,6 +442,33 @@ class TestIndexParsing(unittest.TestCase):
         ).encode("utf-8")
         with self.assertRaises(MOD.ReleaseArchiveError):
             MOD.parse_multi_arch_index(raw, sha256_digest(raw))
+
+    def test_ignores_darwin_amd64_and_allows_optional_media_type(self) -> None:
+        d_amd64 = "sha256:" + "1" * 64
+        d_arm64 = "sha256:" + "2" * 64
+        raw = json.dumps(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "digest": "sha256:" + "7" * 64,
+                        "platform": {"os": "darwin", "architecture": "amd64"},
+                    },
+                    {
+                        "digest": d_amd64,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    },
+                    {
+                        "digest": d_arm64,
+                        "platform": {"os": "linux", "architecture": "arm64"},
+                    },
+                ],
+            }
+        ).encode("utf-8")
+        self.assertEqual(
+            MOD.parse_multi_arch_index(raw, sha256_digest(raw)),
+            {"amd64": d_amd64, "arm64": d_arm64},
+        )
 
 
 class TestOciExtraction(unittest.TestCase):
@@ -613,6 +651,56 @@ class TestPackagingAndVerification(unittest.TestCase):
             with self.assertRaises(MOD.ReleaseArchiveError):
                 MOD.verify_elf_header(p, "arm64")
 
+            p.write_bytes(b"\x7fELF" + b"\x00" * 10)
+            with self.assertRaises(MOD.ReleaseArchiveError):
+                MOD.verify_elf_header(p, "amd64")
+
+    def test_publish_sets_0755_on_new_dir_and_overwrites_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            spec, _, _ = self._prepare_kit(base)
+            with mock.patch.object(
+                MOD,
+                "run_target_binary",
+                side_effect=make_fake_bin_runner("0.2.0"),
+            ):
+                MOD.execute(spec)
+            self.assertEqual(stat.S_IMODE(os.lstat(spec.output_dir).st_mode), 0o755)
+
+            # Повторная публикация в существующий каталог должна пройти успешно.
+            MOD.publish_kit_atomically(spec.output_dir, spec.output_dir, spec.version)
+            self.assertTrue((spec.output_dir / "SHA256SUMS").is_file())
+
+    def test_verify_only_rejects_extra_file_in_kit_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            spec, _, _ = self._prepare_kit(base)
+            with mock.patch.object(
+                MOD,
+                "run_target_binary",
+                side_effect=make_fake_bin_runner("0.2.0"),
+            ):
+                MOD.execute(spec)
+            (spec.output_dir / "extra.txt").write_text("stray", encoding="utf-8")
+            verify_spec = MOD.ArchiveSpec(
+                version=spec.version,
+                image=spec.image,
+                digest=spec.digest,
+                output_dir=spec.output_dir,
+                repo_root=spec.repo_root,
+                expected_binary_version=spec.expected_binary_version,
+                oci_layout=spec.oci_layout,
+                verify_only=True,
+            )
+            with mock.patch.object(
+                MOD,
+                "run_target_binary",
+                side_effect=make_fake_bin_runner("0.2.0"),
+            ):
+                with self.assertRaises(MOD.ReleaseArchiveError) as ctx:
+                    MOD.execute(verify_spec)
+            self.assertIn("extra.txt", str(ctx.exception))
+
     def test_failure_during_verification_leaves_no_partial_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -700,7 +788,7 @@ class TestRegistryExtraction(unittest.TestCase):
         index_digest = sha256_digest(raw_index)
         calls: list[list[str]] = []
 
-        def fake_run(cmd: list[str], *, cwd=None, text: bool = True):
+        def fake_run(cmd: list[str], *, cwd=None, text: bool = True, timeout: float = 120):
             calls.append(cmd)
             if cmd[:4] == ["docker", "buildx", "imagetools", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, stdout=raw_index, stderr=b"")
@@ -732,6 +820,73 @@ class TestRegistryExtraction(unittest.TestCase):
                     MOD.extract_from_registry(spec, Path(tmp) / "work")
 
         self.assertIn(["docker", "rm", "-f", "cid-123"], calls)
+
+    def test_cross_arch_runs_via_docker_container_and_qemu_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            unpack_dir = base / "unpack"
+            root_name = "modem-sms-forwarder-v0.2.0-linux-arm64"
+            bin_path = unpack_dir / root_name / "modem-sms-forwarder"
+            cfg_path = unpack_dir / root_name / "config.example.toml"
+            secrets_path = base / "secrets.env"
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            bin_path.write_bytes(b"stub")
+            cfg_path.write_text("", encoding="utf-8")
+            secrets_path.write_text("", encoding="utf-8")
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout="modem-sms-forwarder 0.2.0\n", stderr="")
+
+            with (
+                mock.patch.object(MOD, "detect_host_arch", return_value="amd64"),
+                mock.patch.object(subprocess, "run", side_effect=fake_subproc),
+            ):
+                MOD.run_target_binary(
+                    bin_path,
+                    "arm64",
+                    ["check-config", "--config", str(cfg_path), "--secrets-file", str(secrets_path)],
+                    platform_image_ref="ghcr.io/fus1ond/modem-sms-forwarder@sha256:" + "1" * 64,
+                    unpack_dir=unpack_dir,
+                    root_name=root_name,
+                    secrets_file=secrets_path,
+                )
+
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertEqual(cmd[:5], ["docker", "run", "--rm", "--platform", "linux/arm64"])
+            self.assertIn("--entrypoint", cmd)
+            self.assertIn(f"/unpack/{root_name}/modem-sms-forwarder", cmd)
+            self.assertIn(f"{secrets_path}:/run/secrets.env:ro", cmd)
+            self.assertIn("/run/secrets.env", cmd)
+
+            # Проверяем fallback на qemu-aarch64 с -L при ENOEXEC в режиме без docker-образа.
+            qemu_cmds: list[list[str]] = []
+            enoexec_err = OSError(errno.ENOEXEC, "Exec format error")
+
+            def fake_qemu_run(cmd, **kwargs):
+                qemu_cmds.append(cmd)
+                if len(qemu_cmds) == 1:
+                    raise enoexec_err
+                return subprocess.CompletedProcess(cmd, 0, stdout="modem-sms-forwarder 0.2.0\n", stderr="")
+
+            with (
+                mock.patch.object(MOD, "detect_host_arch", return_value="amd64"),
+                mock.patch.object(MOD.shutil, "which", return_value="/usr/bin/qemu-aarch64"),
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(Path, "is_dir", return_value=True),
+                mock.patch.object(subprocess, "run", side_effect=fake_qemu_run),
+            ):
+                os.environ.pop("QEMU_LD_PREFIX", None)
+                MOD.run_target_binary(bin_path, "arm64", ["--version"])
+
+            self.assertEqual(len(qemu_cmds), 2)
+            self.assertEqual(
+                qemu_cmds[1],
+                ["/usr/bin/qemu-aarch64", "-L", "/usr/aarch64-linux-gnu", str(bin_path), "--version"],
+            )
 
 
 if __name__ == "__main__":
