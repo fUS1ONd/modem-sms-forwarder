@@ -580,8 +580,8 @@ fn non_moscow_timezone_uses_iana_label_and_recovery_forces_full_sync() {
         .unwrap()
         .to_owned();
     assert!(
-        first_text.contains("28.02.2026 11:22:33 UTC") && !first_text.contains("МСК"),
-        "неожиданный формат часового пояса: {first_text}"
+        first_text.contains("SIM 0012, 28.02 11:22") && !first_text.contains("МСК"),
+        "неожиданный формат даты: {first_text}"
     );
     let second_text = serde_json::from_str::<Value>(&reqs[1].body).unwrap()["text"]
         .as_str()
@@ -649,7 +649,7 @@ fn permanently_rejected_sms_is_isolated_so_following_sms_delivers() {
     assert_eq!(reqs.len(), 3);
     let warning = serde_json::from_str::<Value>(&reqs[1].body).unwrap();
     let text = warning["text"].as_str().unwrap();
-    assert!(text.contains("отклон") && text.contains("МСК"));
+    assert!(text.contains("Telegram отклонил SMS") && text.contains("(SIM 0012)"));
     assert!(!text.contains("MARKER_"));
     let second_text = serde_json::from_str::<Value>(&reqs[2].body).unwrap()["text"]
         .as_str()
@@ -880,7 +880,10 @@ fn retry_and_summary_use_the_proxy_without_reordering_sms() {
         assert_eq!(requests[0].body, requests[1].body);
         assert!(requests[0].body.contains("MARKER_first"));
         let summary = &requests[2].body;
-        assert!(summary.contains("UTC") && summary.contains(&format!("{} с.", duration / 1000)));
+        assert!(
+            summary.contains("Доставка в Telegram восстановлена")
+                && summary.contains(&format!("Пауза {} с", duration / 1000))
+        );
         assert!(!summary.contains("MARKER_"));
         assert!(requests[3].body.contains("MARKER_second"));
     }

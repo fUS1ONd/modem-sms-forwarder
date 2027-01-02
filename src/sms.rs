@@ -3,11 +3,12 @@
 use crate::{
     Filters,
     hilink::Sms,
-    sms_codes::{self, MessageMarkup},
+    sms_codes,
+    telegram::{EntityKind, OutgoingMarkup, TextEntity, entity_for_byte_range},
 };
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use ring::digest::{Context, SHA256};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Identity(u32, [u8; 32]);
@@ -35,14 +36,13 @@ impl Filters {
 pub(crate) struct Notification {
     pub sender: String,
     pub text: String,
-    pub markup: Option<MessageMarkup>,
+    pub markup: Option<OutgoingMarkup>,
     pub detected: Instant,
     received: Option<Timestamp>,
 }
 
 pub(crate) struct Formatter<'a> {
     zone: TimeZone,
-    label: &'static str,
     suffix: &'a str,
 }
 
@@ -51,18 +51,68 @@ impl<'a> Formatter<'a> {
         let (name, data) = jiff_tzdb::get(&config.formatting.timezone)?;
         Some(Self {
             zone: TimeZone::tzif(name, data).ok()?,
-            label: if name == "Europe/Moscow" {
-                "МСК"
-            } else {
-                name
-            },
             suffix: &config.modem.sim_suffix,
         })
     }
 
-    pub fn time(&self, timestamp: Timestamp) -> String {
+    pub fn suffix(&self) -> &str {
+        self.suffix
+    }
+
+    pub fn short_datetime(&self, timestamp: Timestamp) -> String {
         let local = timestamp.to_zoned(self.zone.clone());
-        format!("{} {}", local.strftime("%d.%m.%Y %H:%M:%S"), self.label)
+        local.strftime("%d.%m %H:%M").to_string()
+    }
+
+    pub fn short_time(&self, timestamp: Timestamp) -> String {
+        let local = timestamp.to_zoned(self.zone.clone());
+        local.strftime("%H:%M").to_string()
+    }
+
+    pub fn interval(&self, start: Timestamp, end: Timestamp) -> String {
+        let z_start = start.to_zoned(self.zone.clone());
+        let z_end = end.to_zoned(self.zone.clone());
+        if z_start.date() == z_end.date() {
+            format!("{}–{}", z_start.strftime("%H:%M"), z_end.strftime("%H:%M"))
+        } else {
+            format!(
+                "{}–{}",
+                z_start.strftime("%d.%m %H:%M"),
+                z_end.strftime("%d.%m %H:%M")
+            )
+        }
+    }
+
+    pub fn duration(duration: Duration) -> String {
+        let secs = duration.as_secs();
+        if secs < 60 {
+            return format!("{secs} с");
+        }
+        if secs < 3600 {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            return if rem == 0 {
+                format!("{mins} мин")
+            } else {
+                format!("{mins} мин {rem} с")
+            };
+        }
+        if secs < 86_400 {
+            let hours = secs / 3600;
+            let mins = (secs % 3600) / 60;
+            return if mins == 0 {
+                format!("{hours} ч")
+            } else {
+                format!("{hours} ч {mins} мин")
+            };
+        }
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        if hours == 0 {
+            format!("{days} д")
+        } else {
+            format!("{days} д {hours} ч")
+        }
     }
 
     fn received(&self, date: &str, now: Timestamp) -> Option<Timestamp> {
@@ -84,11 +134,45 @@ impl<'a> Formatter<'a> {
         } else {
             "обнаружено "
         };
-        let time = self.time(received.unwrap_or(now));
-        let footer = format!("\n\n{} · SIM {}\n{prefix}{time}", sms.sender, self.suffix);
+        let time = self.short_datetime(received.unwrap_or(now));
+        let meta = format!("SIM {}, {prefix}{time}", self.suffix);
+        let footer_start = sms.content.len() + 2;
+        let (text, sender_range, meta_start) = if sms.sender.is_empty() {
+            (format!("{}\n\n{meta}", sms.content), None, footer_start)
+        } else {
+            let sender_end = footer_start + sms.sender.len();
+            let meta_start = sender_end + 2;
+            (
+                format!("{}\n\n{}, {meta}", sms.content, sms.sender),
+                Some((footer_start, sender_end)),
+                meta_start,
+            )
+        };
+
         let extraction = sms_codes::extract(&sms.content);
-        let text = format!("{}{footer}", sms.content);
-        let markup = sms_codes::build_markup(&text, 0, &sms.content, &extraction);
+        let code_markup = sms_codes::build_markup(&text, 0, &sms.content, &extraction);
+        let mut entities = Vec::new();
+        let mut copy_buttons = Vec::new();
+        if let Some(cm) = code_markup {
+            entities.extend(cm.entities.into_iter().map(|e| TextEntity {
+                kind: EntityKind::Code,
+                offset: e.offset,
+                length: e.length,
+            }));
+            copy_buttons = cm.copy_buttons;
+        }
+        if let Some((start, end)) = sender_range
+            && let Some(e) = entity_for_byte_range(&text, EntityKind::Bold, start, end)
+        {
+            entities.push(e);
+        }
+        if let Some(e) = entity_for_byte_range(&text, EntityKind::Italic, meta_start, text.len()) {
+            entities.push(e);
+        }
+        let markup = (!entities.is_empty() || !copy_buttons.is_empty()).then_some(OutgoingMarkup {
+            entities,
+            copy_buttons,
+        });
         Notification {
             sender: sms.sender,
             text,
@@ -184,11 +268,7 @@ mod tests {
         let live = inbox.accept(vec![read], &config.filters, &format, now, detected);
         assert_eq!(live.pending.len(), 1);
         assert_eq!(live.pending[0].detected, detected);
-        assert!(
-            live.pending[0]
-                .text
-                .contains("обнаружено 01.03.2026 13:00:01 МСК")
-        );
+        assert!(live.pending[0].text.contains("обнаружено 01.03 13:00"));
         let unread = sms(1, "Sender", "", "new");
         assert!(!inbox.changed(Some(&unread)));
         assert!(
@@ -235,9 +315,9 @@ mod tests {
         };
         assert_eq!(
             message("2026-02-28 11:22:33"),
-            format!("{body}\n\nSender · SIM 0012\n28.02.2026 11:22:33 МСК")
+            format!("{body}\n\nSender, SIM 0012, 28.02 11:22")
         );
-        assert!(message("2026-02-28T11:22:33Z").contains("14:22:33 МСК"));
+        assert!(message("2026-02-28T11:22:33Z").contains("28.02 14:22"));
         for date in [
             "",
             "broken",
@@ -245,7 +325,7 @@ mod tests {
             "2026-02-30 12:00:00",
             "2026-03-02 12:00:00",
         ] {
-            assert!(message(date).contains("обнаружено 01.03.2026 13:00:00 МСК"));
+            assert!(message(date).contains("обнаружено 01.03 13:00"));
         }
     }
 
@@ -288,7 +368,26 @@ mod tests {
             now,
             Instant::now(),
         );
-        assert!(no_code.markup.is_none());
+        let no_code_markup = no_code.markup.expect("должна быть типографика подписи");
+        assert!(no_code_markup.copy_buttons.is_empty());
+        let no_code_units: Vec<u16> = no_code.text.encode_utf16().collect();
+        let no_code_entities: Vec<(EntityKind, String)> = no_code_markup
+            .entities
+            .iter()
+            .map(|e| {
+                (
+                    e.kind,
+                    String::from_utf16(&no_code_units[e.offset..e.offset + e.length]).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            no_code_entities,
+            vec![
+                (EntityKind::Bold, "Код 999999".into()),
+                (EntityKind::Italic, "SIM 0012, 28.02 11:22".into()),
+            ]
+        );
 
         let with_code = format.notification(
             sms(
@@ -302,16 +401,51 @@ mod tests {
         );
         assert_eq!(
             with_code.text,
-            "🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456\n\nКод 999999 🚀 · SIM 0012\n28.02.2026 11:22:33 МСК"
+            "🔑 Ваш код: 0042. Повтор: 0042. OTP: 123456\n\nКод 999999 🚀, SIM 0012, 28.02 11:22"
         );
         let markup = with_code.markup.expect("должно быть оформление кодов");
         assert_eq!(markup.copy_buttons, vec!["0042", "123456"]);
         let units: Vec<u16> = with_code.text.encode_utf16().collect();
-        let recovered: Vec<String> = markup
+        let recovered: Vec<(EntityKind, String)> = markup
             .entities
             .iter()
-            .map(|e| String::from_utf16(&units[e.offset..e.offset + e.length]).unwrap())
+            .map(|e| {
+                (
+                    e.kind,
+                    String::from_utf16(&units[e.offset..e.offset + e.length]).unwrap(),
+                )
+            })
             .collect();
-        assert_eq!(recovered, vec!["0042", "0042", "123456"]);
+        assert_eq!(
+            recovered,
+            vec![
+                (EntityKind::Code, "0042".into()),
+                (EntityKind::Code, "0042".into()),
+                (EntityKind::Code, "123456".into()),
+                (EntityKind::Bold, "Код 999999 🚀".into()),
+                (EntityKind::Italic, "SIM 0012, 28.02 11:22".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_human_readable_durations_and_intervals() {
+        let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
+        let format = Formatter::new(&config).unwrap();
+        assert_eq!(Formatter::duration(Duration::from_secs(0)), "0 с");
+        assert_eq!(Formatter::duration(Duration::from_secs(59)), "59 с");
+        assert_eq!(Formatter::duration(Duration::from_secs(60)), "1 мин");
+        assert_eq!(Formatter::duration(Duration::from_secs(269)), "4 мин 29 с");
+        assert_eq!(Formatter::duration(Duration::from_secs(376)), "6 мин 16 с");
+        assert_eq!(Formatter::duration(Duration::from_secs(3600)), "1 ч");
+        assert_eq!(Formatter::duration(Duration::from_secs(4320)), "1 ч 12 мин");
+        assert_eq!(Formatter::duration(Duration::from_secs(86_400)), "1 д");
+        assert_eq!(Formatter::duration(Duration::from_secs(90_000)), "1 д 1 ч");
+
+        let t1: Timestamp = "2026-06-15T09:34:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-06-15T09:41:12Z".parse().unwrap();
+        let t3: Timestamp = "2026-06-16T00:05:00Z".parse().unwrap();
+        assert_eq!(format.interval(t1, t2), "12:34–12:41");
+        assert_eq!(format.interval(t1, t3), "15.06 12:34–16.06 03:05");
     }
 }

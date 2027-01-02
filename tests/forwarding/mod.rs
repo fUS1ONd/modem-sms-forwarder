@@ -289,7 +289,7 @@ fn one_page_forwarding_through_proxy_survives_restart() {
         assert!(body.get("parse_mode").is_none());
         assert_eq!(body["link_preview_options"]["is_disabled"], true);
         let text = body["text"].as_str().unwrap();
-        assert!(text.contains("MARKER_a") && text.contains("0012") && text.contains("МСК"));
+        assert!(text.contains("MARKER_a, SIM 0012, "));
         bodies.push(
             text.split_once("\n\n")
                 .unwrap()
@@ -470,8 +470,9 @@ fn memory_alerts_follow_counts_even_with_unchanged_latest_sms() {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["chat_id"], TEST_CHAT_ID);
         let text = body["text"].as_str().unwrap();
-        assert!(text.starts_with(prefix) && text.ends_with("Asia/Tokyo"));
+        assert!(text.starts_with(prefix) && text.ends_with("(SIM 0012)"));
         assert!(!text.contains("MARKER"));
+        assert_service_blockquote(&body);
     }
 }
 
@@ -556,10 +557,8 @@ fn sim_transitions_are_logged_and_reported_through_socks() {
     for (req, expected) in requests.iter().zip(["SIM", "восстановлен"]) {
         let payload: Value = serde_json::from_str(&req.body).unwrap();
         let text = payload["text"].as_str().unwrap();
-        assert!(text.contains(expected) && text.contains("UTC") && !text.contains("MARKER"));
-        assert!(payload.get("entities").is_none());
-        assert!(payload.get("reply_markup").is_none());
-        assert!(payload.get("parse_mode").is_none());
+        assert!(text.contains(expected) && !text.contains("MARKER"));
+        assert_service_blockquote(&payload);
     }
 }
 
@@ -643,14 +642,16 @@ fn spawn_scripted_telegram(
     (port, stop, handle)
 }
 
-fn recover_utf16_entities(payload: &Value) -> Vec<String> {
+fn recover_entities_by_type(payload: &Value, kind: &str) -> Vec<String> {
     let text = payload["text"].as_str().unwrap();
     let units: Vec<u16> = text.encode_utf16().collect();
-    let entities = payload["entities"].as_array().unwrap();
-    entities
-        .iter()
+    payload
+        .get("entities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entity| entity["type"] == kind)
         .map(|entity| {
-            assert_eq!(entity["type"], "code");
             let offset = entity["offset"].as_u64().unwrap() as usize;
             let length = entity["length"].as_u64().unwrap() as usize;
             String::from_utf16(&units[offset..offset + length]).unwrap()
@@ -658,18 +659,47 @@ fn recover_utf16_entities(payload: &Value) -> Vec<String> {
         .collect()
 }
 
+fn recover_utf16_entities(payload: &Value) -> Vec<String> {
+    recover_entities_by_type(payload, "code")
+}
+
+fn assert_service_blockquote(payload: &Value) {
+    assert!(payload.get("parse_mode").is_none());
+    assert!(payload.get("reply_markup").is_none());
+    assert_eq!(payload["link_preview_options"]["is_disabled"], true);
+    let text = payload["text"].as_str().unwrap();
+    assert_eq!(
+        recover_entities_by_type(payload, "code"),
+        Vec::<String>::new()
+    );
+    assert_eq!(recover_entities_by_type(payload, "blockquote"), [text]);
+    assert_eq!(
+        recover_entities_by_type(payload, "bold"),
+        [text.lines().next().unwrap()]
+    );
+}
+
 fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
     let keyboard = payload["reply_markup"]["inline_keyboard"]
         .as_array()
         .unwrap();
-    assert_eq!(keyboard.len(), expected.len());
-    for (row, &value) in keyboard.iter().zip(expected) {
+    let cols = if expected.len() <= 1 {
+        1
+    } else if expected.len() == 3 && expected.iter().all(|b| b.chars().count() <= 6) {
+        3
+    } else {
+        2
+    };
+    let expected_rows: Vec<&[&str]> = expected.chunks(cols).collect();
+    assert_eq!(keyboard.len(), expected_rows.len());
+    for (row, &expected_row) in keyboard.iter().zip(&expected_rows) {
         let row = row.as_array().unwrap();
-        assert_eq!(row.len(), 1);
-        let button = &row[0];
-        assert_eq!(button["text"], format!("Скопировать {value}"));
-        assert_eq!(button["copy_text"]["text"], value);
-        assert!(button.get("callback_data").is_none());
+        assert_eq!(row.len(), expected_row.len());
+        for (button, &value) in row.iter().zip(expected_row) {
+            assert_eq!(button["text"], value);
+            assert_eq!(button["copy_text"]["text"], value);
+            assert!(button.get("callback_data").is_none());
+        }
     }
 }
 
@@ -738,12 +768,20 @@ fn forwards_digital_codes_with_utf16_entities_copy_buttons_and_no_leaks() {
     assert_eq!(payload["link_preview_options"]["is_disabled"], true);
     assert_eq!(
         payload["text"].as_str().unwrap(),
-        format!("{content}\n\nBank 🚀 999999 · SIM 0012\n01.03.2026 12:00:00 МСК")
+        format!("{content}\n\nBank 🚀 999999, SIM 0012, 01.03 12:00")
     );
     assert_eq!(recover_utf16_entities(&payload), ["0042", "123456", "0042"]);
+    assert_eq!(
+        recover_entities_by_type(&payload, "bold"),
+        ["Bank 🚀 999999"]
+    );
+    assert_eq!(
+        recover_entities_by_type(&payload, "italic"),
+        ["SIM 0012, 01.03 12:00"]
+    );
     assert_copy_buttons(&payload, &["0042", "123456"]);
 
-    // Убеждаемся, что без совпадений поля entities и reply_markup отсутствуют.
+    // Убеждаемся, что без совпадений нет code-выделений и reply_markup, остаётся только типографика подписи.
     let (_, plain_requests) = run_single_sms_scenario(
         "Код 888888",
         "Баланс карты *4321 составляет 15420,50 ₽.",
@@ -756,8 +794,16 @@ fn forwards_digital_codes_with_utf16_entities_copy_buttons_and_no_leaks() {
     assert_eq!(plain_requests.len(), 1);
     let plain_payload: Value = serde_json::from_str(&plain_requests[0].body).unwrap();
     assert!(plain_payload.get("parse_mode").is_none());
-    assert!(plain_payload.get("entities").is_none());
     assert!(plain_payload.get("reply_markup").is_none());
+    assert!(recover_utf16_entities(&plain_payload).is_empty());
+    assert_eq!(
+        recover_entities_by_type(&plain_payload, "bold"),
+        ["Код 888888"]
+    );
+    assert_eq!(
+        recover_entities_by_type(&plain_payload, "italic"),
+        ["SIM 0012, 01.03 12:00"]
+    );
     assert_eq!(plain_payload["link_preview_options"]["is_disabled"], true);
 }
 
@@ -823,8 +869,7 @@ fn falls_back_once_on_explicit_markup_and_keyboard_errors() {
     );
     assert_eq!(failed_requests.len(), 3);
     let warning: Value = serde_json::from_str(&failed_requests[2].body).unwrap();
-    assert!(warning.get("entities").is_none());
-    assert!(warning.get("reply_markup").is_none());
+    assert_service_blockquote(&warning);
     assert!(warning["text"].as_str().unwrap().contains("отклонил SMS"));
 
     // Отказ повторной попытки по reply_markup не зацикливает fallback и классифицируется как channel_unavailable.
@@ -922,7 +967,6 @@ fn does_not_strip_markup_on_rate_limit_server_error_unknown_400_or_lost_response
         assert_eq!(recover_utf16_entities(&req1), ["004281"]);
         assert_eq!(recover_utf16_entities(&req2), ["004281"]);
         assert_copy_buttons(&req2, &["004281"]);
-        assert!(req3.get("entities").is_none());
-        assert!(req3.get("reply_markup").is_none());
+        assert_service_blockquote(&req3);
     }
 }
