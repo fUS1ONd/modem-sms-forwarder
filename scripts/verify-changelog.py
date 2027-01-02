@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 GENERATOR = ROOT / "scripts" / "generate-changelog.py"
+TITLE_CHECKER = ROOT / "scripts" / "check-commit-titles.py"
 CLIFF_CONFIG = ROOT / "cliff.toml"
 CHANGELOG = ROOT / "CHANGELOG.md"
 REPO_URL = "https://github.com/fUS1ONd/modem-sms-forwarder"
@@ -67,7 +68,12 @@ def clean_env() -> dict[str, str]:
     return env
 
 
-def run_generator(repo: Path, output: Path, repo_url: str | None = None) -> subprocess.CompletedProcess[str]:
+def run_generator(
+    repo: Path,
+    output: Path | None = None,
+    repo_url: str | None = None,
+    extra_args: list[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [
         sys.executable,
         str(GENERATOR),
@@ -75,12 +81,44 @@ def run_generator(repo: Path, output: Path, repo_url: str | None = None) -> subp
         str(repo),
         "--config",
         str(CLIFF_CONFIG),
-        "--output",
-        str(output),
     ]
+    if output is not None:
+        cmd.extend(["--output", str(output)])
     if repo_url is not None:
         cmd.extend(["--repo-url", repo_url])
+    if extra_args:
+        cmd.extend(extra_args)
     return subprocess.run(cmd, env=clean_env(), text=True, capture_output=True)
+
+
+def run_title_check(pr_title: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(TITLE_CHECKER), "--pr-title", pr_title],
+        env=clean_env(),
+        text=True,
+        capture_output=True,
+    )
+
+
+def write_cargo_toml(repo: Path, version: str) -> None:
+    content = (
+        "[package]\n"
+        'name = "modem-sms-forwarder"\n'
+        f'version = "{version}"\n'
+        'edition = "2024"\n'
+    )
+    (repo / "Cargo.toml").write_text(content, encoding="utf-8")
+
+
+def extract_release_block(markdown: str, version: str) -> str:
+    pattern = re.compile(
+        rf"(^## {re.escape(version)} — \d{{4}}-\d{{2}}-\d{{2}}\n.*?)(?=^## |\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(markdown)
+    if match is None:
+        raise AssertionError(f"В журнале не найден раздел {version}")
+    return match.group(1).rstrip("\n") + "\n"
 
 
 def parse_sections(markdown: str) -> list[tuple[str, list[str]]]:
@@ -405,6 +443,382 @@ class ChangelogTests(unittest.TestCase):
         combined = res.stdout + res.stderr
         self.assertNotIn("SECRET_RAW_BODY_TOKEN", combined)
         self.assertNotIn("секретный-текст-не-выводить", combined)
+
+    def test_v020_lifecycle_is_byte_identical_across_dev_main_and_tag(self) -> None:
+        repo = self.tmp_path / "two-versions"
+        repo.mkdir()
+        synth_url = "https://github.com/example/two-versions"
+        git_run(repo, "init", "-b", "main")
+
+        write_cargo_toml(repo, "0.1.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(
+            repo,
+            "commit",
+            "-m",
+            "chore: создать каркас проекта",
+            env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"},
+        )
+        root_sha = git_run(repo, "rev-parse", "HEAD")
+
+        git_run(repo, "checkout", "-b", "dev", root_sha)
+        git_run(repo, "checkout", "-b", "feat/v1")
+        make_commit(repo, "v1.txt", "1\n", "feat: функция первой версии", "2026-10-01T11:00:00+00:00")
+        v1_pr_sha = make_pr_merge(repo, "dev", "feat/v1", 1, "feat: добавить первую версию", "2026-10-01T12:00:00+00:00")
+
+        # v0.1.0 стоит на merge-коммите main, который НЕ входит в историю предков dev.
+        make_pr_merge(repo, "main", "dev", 2, "release: продвинуть dev в main", "2026-10-02T12:00:00+00:00")
+        git_run(
+            repo,
+            "tag",
+            "-a",
+            "v0.1.0",
+            "-m",
+            "release: выпустить v0.1.0",
+            env_extra={"GIT_COMMITTER_DATE": "2026-10-03T12:00:00+00:00"},
+        )
+
+        # Новая разработка продолжается на dev без слияния merge-коммита main обратно.
+        git_run(repo, "checkout", "dev")
+
+        # Вложенные PR внутри сводного PR.
+        git_run(repo, "checkout", "-b", "feat/bundle-v2")
+        git_run(repo, "checkout", "-b", "feat/nested-v2")
+        make_commit(repo, "n.txt", "1\n", "fix: черновая правка внутри PR", "2026-10-05T10:00:00+00:00")
+        nested_pr_sha = make_pr_merge(
+            repo,
+            "feat/bundle-v2",
+            "feat/nested-v2",
+            3,
+            "feat: добавить поддержку второй версии",
+            "2026-10-05T11:00:00+00:00",
+        )
+        make_pr_merge(
+            repo,
+            "dev",
+            "feat/bundle-v2",
+            4,
+            "feat: сводное слияние второй версии",
+            "2026-10-05T12:00:00+00:00",
+        )
+
+        # Прямой коммит и обычные технические изменения обязаны сохраняться.
+        direct_ci_sha = make_commit(repo, "ci.txt", "1\n", "ci: ускорить сборку в CI", "2026-10-05T13:00:00+00:00")
+        direct_build_sha = make_commit(repo, "build.txt", "1\n", "build: обновить скрипт сборки", "2026-10-05T13:10:00+00:00")
+        direct_refactor_sha = make_commit(repo, "ref.txt", "1\n", "refactor: упростить разбор ответа", "2026-10-05T13:20:00+00:00")
+        direct_chore_sha = make_commit(repo, "deps.txt", "1\n", "chore: обновить зависимости", "2026-10-05T13:30:00+00:00")
+
+        # Служебный PR подготовки версии совместим с проверкой заголовков #39.
+        prep_title = "chore: подготовить выпуск v0.2.0"
+        title_res = run_title_check(prep_title)
+        self.assertEqual(title_res.returncode, 0, f"Заголовок {prep_title!r} должен проходить check-commit-titles.py: {title_res.stderr}")
+
+        git_run(repo, "checkout", "-b", "chore/prepare-v0.2.0")
+        write_cargo_toml(repo, "0.2.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(
+            repo,
+            "commit",
+            "-m",
+            "chore: обновить версию в Cargo.toml",
+            env_extra={"GIT_AUTHOR_DATE": "2026-10-08T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-08T10:00:00+00:00"},
+        )
+        make_commit(repo, "CHANGELOG.md", "draft\n", "chore: обновить журнал изменений", "2026-10-08T10:05:00+00:00")
+        make_pr_merge(
+            repo,
+            "dev",
+            "chore/prepare-v0.2.0",
+            5,
+            prep_title,
+            "2026-10-08T11:00:00+00:00",
+        )
+
+        # Состояние 1: на ветке dev до слияния в main и до постановки тега v0.2.0.
+        out_dev = self.tmp_path / "dev.md"
+        res_dev = run_generator(repo, out_dev, repo_url=synth_url)
+        self.assertEqual(res_dev.returncode, 0, f"stderr: {res_dev.stderr}\nstdout: {res_dev.stdout}")
+        dev_text = out_dev.read_text(encoding="utf-8")
+
+        # Повторный запуск не меняет файл.
+        out_dev_repeat = self.tmp_path / "dev-repeat.md"
+        res_repeat = run_generator(repo, out_dev_repeat, repo_url=synth_url)
+        self.assertEqual(res_repeat.returncode, 0, f"stderr: {res_repeat.stderr}")
+        self.assertEqual(out_dev.read_bytes(), out_dev_repeat.read_bytes())
+
+        # Дата выпуска детерминирована по последнему включённому изменению (2026-10-05), а не по PR подготовки (2026-10-08).
+        self.assertIn("## v0.2.0 — 2026-10-05", dev_text)
+        self.assertIn("## v0.1.0 — 2026-10-01", dev_text)
+        self.assertIn(f"[Полное сравнение изменений]({synth_url}/compare/v0.1.0...v0.2.0)", dev_text)
+        # Между разделами ровно одна пустая строка, без склейки и без тройных переводов строк.
+        self.assertNotIn("\n\n\n", dev_text)
+        self.assertRegex(dev_text, r"\)\n\n## v0\.1\.0 — 2026-10-01\n")
+
+        v020_dev_block = extract_release_block(dev_text, "v0.2.0")
+        v010_dev_block = extract_release_block(dev_text, "v0.1.0")
+
+        # Проверяем содержимое v0.2.0: нет старого v0.1.0, сводных и служебных PR/коммитов, но есть обычные технические.
+        self.assertIn(f"([#3]({synth_url}/pull/3), [{nested_pr_sha[:7]}]({synth_url}/commit/{nested_pr_sha}))", v020_dev_block)
+        self.assertIn(f"ускорить сборку в CI ([{direct_ci_sha[:7]}]({synth_url}/commit/{direct_ci_sha}))", v020_dev_block)
+        self.assertIn(f"обновить скрипт сборки ([{direct_build_sha[:7]}]({synth_url}/commit/{direct_build_sha}))", v020_dev_block)
+        self.assertIn(f"упростить разбор ответа ([{direct_refactor_sha[:7]}]({synth_url}/commit/{direct_refactor_sha}))", v020_dev_block)
+        self.assertIn(f"обновить зависимости ([{direct_chore_sha[:7]}]({synth_url}/commit/{direct_chore_sha}))", v020_dev_block)
+        for forbidden in (
+            v1_pr_sha[:7],
+            root_sha[:7],
+            "#1",
+            "#2",
+            "#4",
+            "#5",
+            "сводное слияние",
+            "черновая правка",
+            "подготовить выпуск v0.2.0",
+            "обновить версию в Cargo.toml",
+            "обновить журнал изменений",
+        ):
+            self.assertNotIn(forbidden, v020_dev_block)
+
+        # Состояние 2: после слияния dev -> main (в другой день), до постановки тега.
+        promo_title = "chore: продвинуть dev в main для v0.2.0"
+        self.assertEqual(run_title_check(promo_title).returncode, 0)
+        make_pr_merge(repo, "main", "dev", 6, promo_title, "2026-10-12T09:00:00+00:00")
+        out_main = self.tmp_path / "main.md"
+        res_main = run_generator(repo, out_main, repo_url=synth_url)
+        self.assertEqual(res_main.returncode, 0, f"stderr: {res_main.stderr}")
+        main_text = out_main.read_text(encoding="utf-8")
+        self.assertEqual(extract_release_block(main_text, "v0.2.0"), v020_dev_block)
+        self.assertEqual(extract_release_block(main_text, "v0.1.0"), v010_dev_block)
+        self.assertEqual(out_main.read_bytes(), out_dev.read_bytes())
+
+        # Состояние 3: после постановки тега v0.2.0 (в ещё более поздний день).
+        git_run(
+            repo,
+            "tag",
+            "-a",
+            "v0.2.0",
+            "-m",
+            "chore: выпустить v0.2.0",
+            env_extra={"GIT_COMMITTER_DATE": "2026-11-20T18:30:00+00:00"},
+        )
+        out_tag = self.tmp_path / "tag.md"
+        res_tag = run_generator(repo, out_tag, repo_url=synth_url)
+        self.assertEqual(res_tag.returncode, 0, f"stderr: {res_tag.stderr}")
+        tag_text = out_tag.read_text(encoding="utf-8")
+        self.assertEqual(extract_release_block(tag_text, "v0.2.0"), v020_dev_block)
+        self.assertEqual(extract_release_block(tag_text, "v0.1.0"), v010_dev_block)
+        self.assertEqual(out_tag.read_bytes(), out_dev.read_bytes())
+
+    def test_check_mode_detects_drift_without_overwriting_or_leaking_content(self) -> None:
+        out = self.tmp_path / "check.md"
+        res_gen = run_generator(ROOT, out, repo_url=REPO_URL)
+        self.assertEqual(res_gen.returncode, 0, f"stderr: {res_gen.stderr}")
+        original = out.read_bytes()
+
+        res_ok = run_generator(ROOT, out, repo_url=REPO_URL, extra_args=["--check"])
+        self.assertEqual(res_ok.returncode, 0, f"stderr: {res_ok.stderr}")
+        self.assertEqual(out.read_bytes(), original)
+
+        secret_marker = "SECRET_MANUAL_EDIT_TOKEN"
+        drifted = original + f"\n- {secret_marker}\n".encode("utf-8")
+        out.write_bytes(drifted)
+
+        res_drift = run_generator(ROOT, out, repo_url=REPO_URL, extra_args=["--check"])
+        self.assertNotEqual(res_drift.returncode, 0)
+        self.assertEqual(out.read_bytes(), drifted, "Режим --check не должен перезаписывать файл")
+        combined = res_drift.stdout + res_drift.stderr
+        self.assertIn("расходится", combined)
+        self.assertNotIn(secret_marker, combined)
+
+        missing = self.tmp_path / "does-not-exist.md"
+        res_missing = run_generator(ROOT, missing, repo_url=REPO_URL, extra_args=["--check"])
+        self.assertNotEqual(res_missing.returncode, 0)
+        self.assertFalse(missing.exists(), "Режим --check не должен создавать отсутствующий файл")
+
+    def test_section_mode_extracts_exact_release_markdown_and_rejects_missing_version(self) -> None:
+        full_text = CHANGELOG.read_text(encoding="utf-8")
+        expected_v010 = extract_release_block(full_text, "v0.1.0")
+
+        res_stdout = run_generator(ROOT, repo_url=REPO_URL, extra_args=["--section", "v0.1.0"])
+        self.assertEqual(res_stdout.returncode, 0, f"stderr: {res_stdout.stderr}")
+        self.assertEqual(res_stdout.stdout, expected_v010)
+        self.assertNotIn("# История изменений", res_stdout.stdout)
+
+        # Проверяем на двух версиях (предстоящая v0.2.0 и тегованная v0.1.0).
+        repo = self.tmp_path / "section-two-versions"
+        repo.mkdir()
+        synth_url = "https://github.com/example/sections"
+        git_run(repo, "init", "-b", "main")
+        write_cargo_toml(repo, "0.1.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(
+            repo,
+            "commit",
+            "-m",
+            "feat: первая функция",
+            env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"},
+        )
+        git_run(repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0", env_extra={"GIT_COMMITTER_DATE": "2026-10-01T10:05:00+00:00"})
+        write_cargo_toml(repo, "0.2.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(
+            repo,
+            "commit",
+            "-m",
+            "fix: исправление во второй версии",
+            env_extra={"GIT_AUTHOR_DATE": "2026-10-02T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-02T10:00:00+00:00"},
+        )
+
+        full_out = self.tmp_path / "sections-full.md"
+        self.assertEqual(run_generator(repo, full_out, repo_url=synth_url).returncode, 0)
+        synth_full = full_out.read_text(encoding="utf-8")
+
+        for version in ("v0.2.0", "v0.1.0"):
+            sec_out = self.tmp_path / f"section-{version}.md"
+            res_sec = run_generator(repo, sec_out, repo_url=synth_url, extra_args=["--section", version])
+            self.assertEqual(res_sec.returncode, 0, f"stderr: {res_sec.stderr}")
+            self.assertEqual(res_sec.stdout, "")
+            self.assertEqual(sec_out.read_text(encoding="utf-8"), extract_release_block(synth_full, version))
+
+        kept = self.tmp_path / "section-kept.md"
+        sentinel = b"KEEP SECTION\n"
+        kept.write_bytes(sentinel)
+        res_not_found = run_generator(repo, kept, repo_url=synth_url, extra_args=["--section", "v9.9.9"])
+        self.assertNotEqual(res_not_found.returncode, 0)
+        self.assertIn("не найдена", res_not_found.stderr)
+        self.assertEqual(kept.read_bytes(), sentinel)
+
+        res_bad_fmt = run_generator(repo, kept, repo_url=synth_url, extra_args=["--section", "0.1.0"])
+        self.assertNotEqual(res_bad_fmt.returncode, 0)
+        self.assertIn("vX.Y.Z", res_bad_fmt.stderr)
+        self.assertEqual(kept.read_bytes(), sentinel)
+
+    def test_ambiguous_target_version_boundaries_fail_and_preserve_existing_file(self) -> None:
+        synth_url = "https://github.com/example/boundaries"
+        sentinel = b"KEEP BOUNDARY\n"
+
+        # 1. Версия в Cargo.toml меньше последнего тега.
+        repo_lower = self.tmp_path / "lower-version"
+        repo_lower.mkdir()
+        git_run(repo_lower, "init", "-b", "main")
+        write_cargo_toml(repo_lower, "0.1.0")
+        git_run(repo_lower, "add", "Cargo.toml")
+        git_run(repo_lower, "commit", "-m", "feat: старт", env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"})
+        git_run(repo_lower, "tag", "-a", "v0.2.0", "-m", "v0.2.0", env_extra={"GIT_COMMITTER_DATE": "2026-10-01T10:05:00+00:00"})
+        out_lower = self.tmp_path / "lower.md"
+        out_lower.write_bytes(sentinel)
+        res_lower = run_generator(repo_lower, out_lower, repo_url=synth_url)
+        self.assertNotEqual(res_lower.returncode, 0)
+        self.assertIn("меньше последнего тега", res_lower.stderr)
+        self.assertEqual(out_lower.read_bytes(), sentinel)
+
+        # 2. Некорректный формат версии в Cargo.toml.
+        repo_invalid = self.tmp_path / "invalid-version"
+        repo_invalid.mkdir()
+        git_run(repo_invalid, "init", "-b", "main")
+        write_cargo_toml(repo_invalid, "0.2.0-rc.1")
+        git_run(repo_invalid, "add", "Cargo.toml")
+        git_run(repo_invalid, "commit", "-m", "feat: старт", env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"})
+        out_invalid = self.tmp_path / "invalid.md"
+        out_invalid.write_bytes(sentinel)
+        res_invalid = run_generator(repo_invalid, out_invalid, repo_url=synth_url)
+        self.assertNotEqual(res_invalid.returncode, 0)
+        self.assertIn("Некорректный формат версии", res_invalid.stderr)
+        self.assertEqual(out_invalid.read_bytes(), sentinel)
+
+        # 3. HEAD является предком последнего тега при большей версии в Cargo.toml.
+        repo_anc = self.tmp_path / "head-ancestor"
+        repo_anc.mkdir()
+        git_run(repo_anc, "init", "-b", "main")
+        write_cargo_toml(repo_anc, "0.2.0")
+        git_run(repo_anc, "add", "Cargo.toml")
+        git_run(repo_anc, "commit", "-m", "feat: первый", env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"})
+        old_sha = git_run(repo_anc, "rev-parse", "HEAD")
+        make_commit(repo_anc, "b.txt", "2\n", "feat: второй", "2026-10-01T11:00:00+00:00")
+        git_run(repo_anc, "tag", "-a", "v0.1.0", "-m", "v0.1.0", env_extra={"GIT_COMMITTER_DATE": "2026-10-01T11:05:00+00:00"})
+        git_run(repo_anc, "checkout", old_sha)
+        out_anc = self.tmp_path / "anc.md"
+        out_anc.write_bytes(sentinel)
+        res_anc = run_generator(repo_anc, out_anc, repo_url=synth_url)
+        self.assertNotEqual(res_anc.returncode, 0)
+        self.assertIn("предком", res_anc.stderr)
+        self.assertEqual(out_anc.read_bytes(), sentinel)
+
+        # 4. HEAD не имеет общего предка с последним тегом (orphan-ветка).
+        repo_orphan = self.tmp_path / "orphan-head"
+        repo_orphan.mkdir()
+        git_run(repo_orphan, "init", "-b", "main")
+        write_cargo_toml(repo_orphan, "0.1.0")
+        git_run(repo_orphan, "add", "Cargo.toml")
+        git_run(repo_orphan, "commit", "-m", "feat: база", env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"})
+        git_run(repo_orphan, "tag", "-a", "v0.1.0", "-m", "v0.1.0", env_extra={"GIT_COMMITTER_DATE": "2026-10-01T10:05:00+00:00"})
+        git_run(repo_orphan, "checkout", "--orphan", "other")
+        write_cargo_toml(repo_orphan, "0.2.0")
+        git_run(repo_orphan, "add", "Cargo.toml")
+        git_run(repo_orphan, "commit", "-m", "feat: чужая история", env_extra={"GIT_AUTHOR_DATE": "2026-10-02T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-02T10:00:00+00:00"})
+        out_orphan = self.tmp_path / "orphan.md"
+        out_orphan.write_bytes(sentinel)
+        res_orphan = run_generator(repo_orphan, out_orphan, repo_url=synth_url)
+        self.assertNotEqual(res_orphan.returncode, 0)
+        self.assertIn("общего предка", res_orphan.stderr)
+        self.assertEqual(out_orphan.read_bytes(), sentinel)
+
+    def test_first_untagged_version_and_direct_dev_promotion_preserve_changes(self) -> None:
+        synth_url = "https://github.com/example/direct-dev"
+        repo = self.tmp_path / "direct-dev"
+        repo.mkdir()
+        git_run(repo, "init", "-b", "main")
+        write_cargo_toml(repo, "0.1.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(repo, "commit", "-m", "feat: первый запуск без тега", env_extra={"GIT_AUTHOR_DATE": "2026-10-01T10:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-01T10:00:00+00:00"})
+
+        # Когда тегов ещё нет, берётся целевая версия из Cargo.toml без ссылки сравнения.
+        out_untagged = self.tmp_path / "untagged.md"
+        res_untagged = run_generator(repo, out_untagged, repo_url=synth_url)
+        self.assertEqual(res_untagged.returncode, 0, f"stderr: {res_untagged.stderr}")
+        untagged_text = out_untagged.read_text(encoding="utf-8")
+        self.assertIn("## v0.1.0 — 2026-10-01", untagged_text)
+        self.assertNotIn("compare/", untagged_text)
+        self.assertIn("первый запуск без тега", untagged_text)
+
+        git_run(repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0", env_extra={"GIT_COMMITTER_DATE": "2026-10-01T10:05:00+00:00"})
+
+        # Прямые коммиты на dev (без вложенных PR), включая похожий обычный chore:.
+        git_run(repo, "checkout", "-b", "dev")
+        direct_feat = make_commit(repo, "feat.txt", "1\n", "feat: прямое изменение на dev", "2026-10-02T10:00:00+00:00")
+        direct_chore_keep = make_commit(
+            repo,
+            "doc.txt",
+            "1\n",
+            "chore: подготовить документацию релиза",
+            "2026-10-02T10:10:00+00:00",
+        )
+        write_cargo_toml(repo, "0.2.0")
+        git_run(repo, "add", "Cargo.toml")
+        git_run(
+            repo,
+            "commit",
+            "-m",
+            "chore: подготовить выпуск v0.2.0",
+            env_extra={"GIT_AUTHOR_DATE": "2026-10-02T11:00:00+00:00", "GIT_COMMITTER_DATE": "2026-10-02T11:00:00+00:00"},
+        )
+        self.assertEqual(run_title_check("chore: подготовить выпуск v0.2.0").returncode, 0)
+        self.assertEqual(run_title_check("chore: выпустить v0.2.0").returncode, 0)
+        self.assertEqual(run_title_check("chore: продвинуть dev в main").returncode, 0)
+
+        out_dev = self.tmp_path / "direct-dev.md"
+        self.assertEqual(run_generator(repo, out_dev, repo_url=synth_url).returncode, 0)
+        make_pr_merge(repo, "main", "dev", 1, "chore: продвинуть dev в main", "2026-10-03T10:00:00+00:00")
+        out_main = self.tmp_path / "direct-main.md"
+        res_main = run_generator(repo, out_main, repo_url=synth_url)
+        self.assertEqual(res_main.returncode, 0, f"stderr: {res_main.stderr}")
+
+        main_text = out_main.read_text(encoding="utf-8")
+        self.assertEqual(out_main.read_bytes(), out_dev.read_bytes())
+        v020 = extract_release_block(main_text, "v0.2.0")
+        self.assertIn(direct_feat[:7], v020)
+        self.assertIn("подготовить документацию релиза", v020)
+        self.assertIn(direct_chore_keep[:7], v020)
+        self.assertNotIn("подготовить выпуск v0.2.0", v020)
+        self.assertNotIn("продвинуть dev в main", v020)
 
 
 if __name__ == "__main__":
