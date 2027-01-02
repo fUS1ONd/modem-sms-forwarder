@@ -2,6 +2,7 @@ use crate::{
     Monitoring,
     hilink::{Error, Status},
     sms::Formatter,
+    telegram::{OutgoingMarkup, service_notice},
 };
 use jiff::Timestamp;
 use std::{
@@ -52,28 +53,35 @@ impl Kind {
 impl Notice {
     // Оба события ссылаются на один инцидент. Повтор после восстановления
     // заменяет тревогу сводкой, а второе событие после сводки пропускается.
-    pub fn message(&self, format: &Formatter) -> Option<(Kind, String)> {
+    pub fn message(&self, format: &Formatter) -> Option<(Kind, String, OutgoingMarkup)> {
         let report = self.0.lock().unwrap();
         let reason = report.reason.description();
-        let start = format.time(report.at);
         match (report.resolved, report.end) {
-            (None, None) => Some((Kind::Warning, format!("{reason}. Начало сбоя: {start}"))),
-            (None, Some((at, duration))) => Some((
-                Kind::Summary,
-                format!(
-                    "Сбой приёма SMS завершён. Причина: {reason}.\nНачало: {start}\nОкончание: {}\nДлительность сбоя: {} с.",
-                    format.time(at),
-                    duration.as_secs()
-                ),
-            )),
-            (Some(Kind::Warning), Some((at, duration))) => Some((
-                Kind::Recovery,
-                format!(
-                    "Приём SMS восстановлен. {}\nДлительность сбоя: {} с.",
-                    format.time(at),
-                    duration.as_secs()
-                ),
-            )),
+            (None, None) => {
+                let tail = format!(
+                    "SIM {}, с {}",
+                    format.suffix(),
+                    format.short_time(report.at)
+                );
+                let (text, markup) = service_notice(reason, None, Some(&tail));
+                Some((Kind::Warning, text, markup))
+            }
+            (None, Some((at, duration))) => {
+                let plain = format!("{reason},");
+                let tail = format!(
+                    "{} ({})",
+                    format.interval(report.at, at),
+                    Formatter::duration(duration)
+                );
+                let (text, markup) =
+                    service_notice("Сбой приёма завершён", Some(&plain), Some(&tail));
+                Some((Kind::Summary, text, markup))
+            }
+            (Some(Kind::Warning), Some((_, duration))) => {
+                let tail = format!("Сбой длился {}", Formatter::duration(duration));
+                let (text, markup) = service_notice("Приём SMS восстановлен", None, Some(&tail));
+                Some((Kind::Recovery, text, markup))
+            }
             _ => None,
         }
     }

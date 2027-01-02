@@ -33,15 +33,16 @@ fn unwrap_ok(resp: ControlResponse) -> Value {
     }
 }
 
-fn recover_utf16_entities(payload: &Value) -> Vec<String> {
+fn recover_entities_by_type(payload: &Value, kind: &str) -> Vec<String> {
     let text = payload["text"].as_str().unwrap();
     let units: Vec<u16> = text.encode_utf16().collect();
-    payload["entities"]
-        .as_array()
-        .unwrap()
-        .iter()
+    payload
+        .get("entities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entity| entity["type"] == kind)
         .map(|entity| {
-            assert_eq!(entity["type"], "code");
             let offset = entity["offset"].as_u64().unwrap() as usize;
             let length = entity["length"].as_u64().unwrap() as usize;
             String::from_utf16(&units[offset..offset + length]).unwrap()
@@ -49,23 +50,39 @@ fn recover_utf16_entities(payload: &Value) -> Vec<String> {
         .collect()
 }
 
+fn recover_utf16_entities(payload: &Value) -> Vec<String> {
+    recover_entities_by_type(payload, "code")
+}
+
 fn assert_copy_buttons(payload: &Value, expected: &[&str]) {
     let keyboard = payload["reply_markup"]["inline_keyboard"]
         .as_array()
         .unwrap();
-    assert_eq!(keyboard.len(), expected.len());
-    for (row, &value) in keyboard.iter().zip(expected) {
+    let cols = if expected.len() <= 1 {
+        1
+    } else if expected.len() == 3 && expected.iter().all(|b| b.chars().count() <= 6) {
+        3
+    } else {
+        2
+    };
+    let expected_rows: Vec<&[&str]> = expected.chunks(cols).collect();
+    assert_eq!(keyboard.len(), expected_rows.len());
+    for (row, &expected_row) in keyboard.iter().zip(&expected_rows) {
         let row = row.as_array().unwrap();
-        assert_eq!(row.len(), 1);
-        assert_eq!(row[0]["text"], format!("Скопировать {value}"));
-        assert_eq!(row[0]["copy_text"]["text"], value);
-        assert!(row[0].get("callback_data").is_none());
+        assert_eq!(row.len(), expected_row.len());
+        for (button, &value) in row.iter().zip(expected_row) {
+            assert_eq!(button["text"], value);
+            assert_eq!(button["copy_text"]["text"], value);
+            assert!(button.get("callback_data").is_none());
+        }
     }
 }
 
-fn assert_plain_without_markup(payload: &Value) {
+fn assert_plain_without_markup(payload: &Value, expected_sender: &str) {
     assert!(payload.get("parse_mode").is_none());
-    assert!(payload.get("entities").is_none());
+    assert!(recover_utf16_entities(payload).is_empty());
+    assert_eq!(recover_entities_by_type(payload, "bold"), [expected_sender]);
+    assert_eq!(recover_entities_by_type(payload, "italic").len(), 1);
     assert!(payload.get("reply_markup").is_none());
     assert_eq!(payload["link_preview_options"]["is_disabled"], true);
 }
@@ -237,15 +254,16 @@ fn stand_delivers_all_extended_formats_mixed_repeat_negative_and_no_leaks() {
         let p = &msg["payload"];
         let text = p["text"].as_str().unwrap();
         assert!(
-            text.starts_with(&format!("{body}\n\n{sender} · SIM 0012\n")),
+            text.starts_with(&format!("{body}\n\n{sender}, SIM 0012, ")),
             "unexpected text: {text:?}"
         );
         if expected_subs.is_empty() {
-            assert_plain_without_markup(p);
+            assert_plain_without_markup(p, sender);
         } else {
             assert!(p.get("parse_mode").is_none());
             assert_eq!(p["link_preview_options"]["is_disabled"], true);
             assert_eq!(recover_utf16_entities(p), expected_subs);
+            assert_eq!(recover_entities_by_type(p, "bold"), [sender]);
             assert_copy_buttons(p, expected_btns);
         }
     }
@@ -366,12 +384,13 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     let p0 = &msgs[0]["payload"];
     let t0 = p0["text"].as_str().unwrap();
     assert!(
-        t0.starts_with(&format!("{custom}\n\nКод 999999 🚀 · SIM 0012\n")),
+        t0.starts_with(&format!("{custom}\n\nКод 999999 🚀, SIM 0012, ")),
         "unexpected text: {t0:?}"
     );
     assert!(p0.get("parse_mode").is_none());
     assert_eq!(p0["link_preview_options"]["is_disabled"], true);
     assert_eq!(recover_utf16_entities(p0), ["0042", "123456", "0042"]);
+    assert_eq!(recover_entities_by_type(p0, "bold"), ["Код 999999 🚀"]);
     assert_copy_buttons(p0, &["0042", "123456"]);
 
     for ((msg, expected_item), expected_code) in
@@ -381,7 +400,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
         let text = p["text"].as_str().unwrap();
         assert!(
             text.starts_with(&format!(
-                "{}\n\n{} · SIM 0012\n",
+                "{}\n\n{}, SIM 0012, ",
                 expected_item.content, expected_item.sender
             )),
             "unexpected text: {text:?}"
@@ -395,7 +414,7 @@ fn stand_delivers_arbitrary_and_seeded_digital_codes_with_dedup_and_no_leaks() {
     let p4 = &msgs[4]["payload"];
     let t4 = p4["text"].as_str().unwrap();
     assert!(
-        t4.starts_with(&format!("{custom}\n\nКод 999999 🚀 · SIM 0012\n")),
+        t4.starts_with(&format!("{custom}\n\nКод 999999 🚀, SIM 0012, ")),
         "unexpected text: {t4:?}"
     );
     assert!(p4.get("parse_mode").is_none());

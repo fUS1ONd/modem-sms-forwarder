@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::{Secrets, Telegram, sms_codes::MessageMarkup, tls};
+use crate::{Secrets, Telegram, tls};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -24,8 +24,111 @@ use ureq::{
 };
 
 pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
-pub const TEST_MESSAGE: &str =
-    "Тестовое сообщение от modem-sms-forwarder. Доставка через Telegram настроена.";
+pub const TEST_MESSAGE: &str = "Доставка настроена\nmodem-sms-forwarder";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntityKind {
+    Code,
+    Bold,
+    Italic,
+    Blockquote,
+}
+
+impl EntityKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Bold => "bold",
+            Self::Italic => "italic",
+            Self::Blockquote => "blockquote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextEntity {
+    pub kind: EntityKind,
+    pub offset: usize,
+    pub length: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OutgoingMarkup {
+    pub entities: Vec<TextEntity>,
+    pub copy_buttons: Vec<String>,
+}
+
+pub(crate) fn entity_for_byte_range(
+    text: &str,
+    kind: EntityKind,
+    byte_start: usize,
+    byte_end: usize,
+) -> Option<TextEntity> {
+    let prefix = text.get(..byte_start)?;
+    let slice = text.get(byte_start..byte_end)?;
+    let length = slice.encode_utf16().count();
+    if length == 0 {
+        return None;
+    }
+    Some(TextEntity {
+        kind,
+        offset: prefix.encode_utf16().count(),
+        length,
+    })
+}
+
+/// Собирает служебное уведомление в нативной цитате (`blockquote`) с жирным заголовком
+/// и опциональным курсивным пояснением. Работает через UTF-16 `entities` без `parse_mode`.
+pub(crate) fn service_notice(
+    title: &str,
+    detail_plain: Option<&str>,
+    detail_italic: Option<&str>,
+) -> (String, OutgoingMarkup) {
+    let mut text = String::from(title);
+    let mut italic_range = None;
+    match (detail_plain, detail_italic) {
+        (Some(plain), Some(italic)) => {
+            text.push('\n');
+            text.push_str(plain);
+            text.push(' ');
+            let start = text.len();
+            text.push_str(italic);
+            italic_range = Some((start, text.len()));
+        }
+        (Some(plain), None) => {
+            text.push('\n');
+            text.push_str(plain);
+        }
+        (None, Some(italic)) => {
+            text.push('\n');
+            let start = text.len();
+            text.push_str(italic);
+            italic_range = Some((start, text.len()));
+        }
+        (None, None) => {}
+    }
+
+    let mut entities = Vec::with_capacity(3);
+    if let Some(e) = entity_for_byte_range(&text, EntityKind::Blockquote, 0, text.len()) {
+        entities.push(e);
+    }
+    if let Some(e) = entity_for_byte_range(&text, EntityKind::Bold, 0, title.len()) {
+        entities.push(e);
+    }
+    if let Some((start, end)) = italic_range
+        && let Some(e) = entity_for_byte_range(&text, EntityKind::Italic, start, end)
+    {
+        entities.push(e);
+    }
+
+    (
+        text,
+        OutgoingMarkup {
+            entities,
+            copy_buttons: Vec::new(),
+        },
+    )
+}
 
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,7 +180,7 @@ struct MessageEntityPayload {
 
 #[derive(Serialize)]
 struct ReplyMarkupPayload {
-    inline_keyboard: Vec<[InlineKeyboardButtonPayload; 1]>,
+    inline_keyboard: Vec<Vec<InlineKeyboardButtonPayload>>,
 }
 
 #[derive(Serialize)]
@@ -302,8 +405,18 @@ fn classify_send_attempt(
     classify_response(status, body).map_err(SendAttemptError::Delivery)
 }
 
+fn copy_button_columns(buttons: &[String]) -> usize {
+    if buttons.len() <= 1 {
+        return 1;
+    }
+    if buttons.len() == 3 && buttons.iter().all(|b| b.chars().count() <= 6) {
+        return 3;
+    }
+    2
+}
+
 fn build_markup_fields(
-    markup: Option<&MessageMarkup>,
+    markup: Option<&OutgoingMarkup>,
 ) -> (
     Option<Vec<MessageEntityPayload>>,
     Option<ReplyMarkupPayload>,
@@ -311,31 +424,36 @@ fn build_markup_fields(
     let Some(markup) = markup else {
         return (None, None);
     };
-    if markup.entities.is_empty() || markup.copy_buttons.is_empty() {
-        return (None, None);
-    }
-    let entities = markup
-        .entities
-        .iter()
-        .map(|entity| MessageEntityPayload {
-            kind: "code",
-            offset: entity.offset,
-            length: entity.length,
-        })
-        .collect();
-    let inline_keyboard = markup
-        .copy_buttons
-        .iter()
-        .map(|value| {
-            [InlineKeyboardButtonPayload {
-                text: format!("Скопировать {value}"),
-                copy_text: CopyTextButtonPayload {
-                    text: value.clone(),
-                },
-            }]
-        })
-        .collect();
-    (Some(entities), Some(ReplyMarkupPayload { inline_keyboard }))
+    let entities = (!markup.entities.is_empty()).then(|| {
+        markup
+            .entities
+            .iter()
+            .map(|entity| MessageEntityPayload {
+                kind: entity.kind.as_str(),
+                offset: entity.offset,
+                length: entity.length,
+            })
+            .collect()
+    });
+    let reply_markup = (!markup.copy_buttons.is_empty()).then(|| {
+        let cols = copy_button_columns(&markup.copy_buttons);
+        let inline_keyboard = markup
+            .copy_buttons
+            .chunks(cols)
+            .map(|row| {
+                row.iter()
+                    .map(|value| InlineKeyboardButtonPayload {
+                        text: value.clone(),
+                        copy_text: CopyTextButtonPayload {
+                            text: value.clone(),
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+        ReplyMarkupPayload { inline_keyboard }
+    });
+    (entities, reply_markup)
 }
 
 fn classify_error_payload(code: u16, parsed: Option<&TelegramResponse>) -> DeliveryError {
@@ -399,6 +517,8 @@ pub fn send_test_with(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<(), DeliveryError> {
+    let (text, markup) = service_notice("Доставка настроена", None, Some("modem-sms-forwarder"));
+    debug_assert_eq!(text, TEST_MESSAGE);
     Client::with(
         config,
         secrets,
@@ -407,7 +527,7 @@ pub fn send_test_with(
         connect_timeout,
         request_timeout,
     )?
-    .send(TEST_MESSAGE)
+    .send_with_markup(&text, Some(&markup))
 }
 
 pub(crate) struct Client {
@@ -477,14 +597,10 @@ impl Client {
         })
     }
 
-    pub fn send(&mut self, text: &str) -> Result<(), DeliveryError> {
-        self.send_with_markup(text, None)
-    }
-
     pub fn send_with_markup(
         &mut self,
         text: &str,
-        markup: Option<&MessageMarkup>,
+        markup: Option<&OutgoingMarkup>,
     ) -> Result<(), DeliveryError> {
         match self.send_once(text, markup) {
             Ok(()) => Ok(()),
@@ -503,7 +619,7 @@ impl Client {
     fn send_once(
         &mut self,
         text: &str,
-        markup: Option<&MessageMarkup>,
+        markup: Option<&OutgoingMarkup>,
     ) -> Result<(), SendAttemptError> {
         self.sent.store(false, Ordering::Release);
         let (entities, reply_markup) = build_markup_fields(markup);
@@ -755,8 +871,9 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        let markup = MessageMarkup {
-            entities: vec![crate::sms_codes::CodeEntity {
+        let markup = OutgoingMarkup {
+            entities: vec![TextEntity {
+                kind: EntityKind::Code,
                 offset: 5,
                 length: 6,
             }],
@@ -768,5 +885,43 @@ mod tests {
         proxy_handle.join().unwrap();
         tg_handle.join().unwrap();
         assert_eq!(err, DeliveryError::ChannelUnavailable);
+    }
+
+    #[test]
+    fn groups_copy_buttons_into_compact_rows_without_prefix() {
+        let (_, rm_one) = build_markup_fields(Some(&OutgoingMarkup {
+            entities: Vec::new(),
+            copy_buttons: vec!["012345".into()],
+        }));
+        let kb_one = rm_one.unwrap().inline_keyboard;
+        assert_eq!(kb_one.len(), 1);
+        assert_eq!(kb_one[0].len(), 1);
+        assert_eq!(kb_one[0][0].text, "012345");
+        assert_eq!(kb_one[0][0].copy_text.text, "012345");
+
+        let (_, rm_two) = build_markup_fields(Some(&OutgoingMarkup {
+            entities: Vec::new(),
+            copy_buttons: vec!["0042".into(), "123456".into()],
+        }));
+        let kb_two = rm_two.unwrap().inline_keyboard;
+        assert_eq!(kb_two.len(), 1);
+        assert_eq!(kb_two[0].len(), 2);
+
+        let (_, rm_three_short) = build_markup_fields(Some(&OutgoingMarkup {
+            entities: Vec::new(),
+            copy_buttons: vec!["0042".into(), "Ab12Cd".into(), "ab12cd".into()],
+        }));
+        let kb_three_short = rm_three_short.unwrap().inline_keyboard;
+        assert_eq!(kb_three_short.len(), 1);
+        assert_eq!(kb_three_short[0].len(), 3);
+
+        let (_, rm_three_long) = build_markup_fields(Some(&OutgoingMarkup {
+            entities: Vec::new(),
+            copy_buttons: vec!["0042".into(), "12345678".into(), "A7b9X2k4P9".into()],
+        }));
+        let kb_three_long = rm_three_long.unwrap().inline_keyboard;
+        assert_eq!(kb_three_long.len(), 2);
+        assert_eq!(kb_three_long[0].len(), 2);
+        assert_eq!(kb_three_long[1].len(), 1);
     }
 }
