@@ -971,409 +971,308 @@ fn does_not_strip_markup_on_rate_limit_server_error_unknown_400_or_lost_response
     }
 }
 
-#[test]
-fn multipart_sms_updates_single_message_and_recomputes_markup_and_buttons() {
-    let tls = tls_fixture("api.telegram.org");
-    let (tg_port, tg_stop, tg_handle) = spawn_scripted_telegram(
-        tls.server_config,
-        vec![
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":777}}"#,
-            },
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":777}}"#,
-            },
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":778}}"#,
-            },
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":778}}"#,
-            },
-        ],
-    );
-    let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
-        target_port: tg_port,
-        expected_auth: None,
-        reject_auth: false,
-    });
-    let (listener, dir) = workspace(proxy_port, &tls.ca_pem, "Europe/Moscow");
-    let service = Service::start(dir.path());
-    modem(
-        &listener,
-        "session",
-        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
-    );
-    let empty = page(&[]);
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>0</LocalInbox></response>",
-    );
-    modem(&listener, "50", &empty);
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["records"], 0);
+struct MultipartStand {
+    listener: TcpListener,
+    _dir: tempfile::TempDir,
+    service: Service,
+    proxy_stop: Arc<AtomicBool>,
+    proxy_handle: thread::JoinHandle<Vec<ProxyObservation>>,
+    tg_stop: Arc<AtomicBool>,
+    tg_handle: thread::JoinHandle<Vec<CapturedRequest>>,
+}
 
-    let part1 = format!("{} Ваш код", "а".repeat(59));
-    assert_eq!(part1.chars().count(), 67);
-    let part2 = format!("{part1}: 004281 🚀\nВторая строка https://example.invalid/info");
-    let make = |index: u32, text: &str| {
-        format!(
-            "<Message><Index>{index}</Index><Phone>MARKER_shop</Phone><Smstat>0</Smstat><Content>{text}</Content><Date>2026-03-01 12:00:00</Date><SmsType>2</SmsType></Message>"
+impl MultipartStand {
+    fn start(responses: Vec<ServerBehavior>) -> Self {
+        let tls = tls_fixture("api.telegram.org");
+        let (tg_port, tg_stop, tg_handle) = spawn_scripted_telegram(tls.server_config, responses);
+        let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
+            target_port: tg_port,
+            expected_auth: None,
+            reject_auth: false,
+        });
+        let (listener, dir) = workspace(proxy_port, &tls.ca_pem, "Europe/Moscow");
+        let service = Service::start(dir.path());
+        modem(
+            &listener,
+            "session",
+            "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
+        );
+        let stand = Self {
+            listener,
+            _dir: dir,
+            service,
+            proxy_stop,
+            proxy_handle,
+            tg_stop,
+            tg_handle,
+        };
+        stand.poll(false, &[]);
+        assert_eq!(stand.service.event("sync")["records"], 0);
+        stand
+    }
+
+    fn poll(&self, check_latest: bool, rows: &[String]) {
+        if check_latest {
+            modem(&self.listener, "1", &page(&rows[..rows.len().min(1)]));
+        }
+        modem(
+            &self.listener,
+            "count",
+            &format!(
+                "<response><LocalInbox>{}</LocalInbox></response>",
+                rows.len()
+            ),
+        );
+        modem(&self.listener, "50", &page(rows));
+        modem(&self.listener, "status", "<response/>");
+    }
+
+    fn finish(self) -> (Vec<ProxyObservation>, Vec<CapturedRequest>) {
+        self.service.stop();
+        self.proxy_stop.store(true, Ordering::Release);
+        self.tg_stop.store(true, Ordering::Release);
+        (
+            self.proxy_handle.join().unwrap(),
+            self.tg_handle.join().unwrap(),
         )
-    };
+    }
+}
 
-    // Опрос 1: пришла 1-я часть составной SMS без кода.
-    modem(&listener, "1", &page(&[make(401, &part1)]));
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[make(401, &part1)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    let d1 = service.event("delivery");
-    assert_eq!(d1["type"], "sms");
-    assert_eq!(d1["result"], "ok");
-
-    // Опрос 2 (в течение 5 с окна): без ReadCount=1 сразу полный снимок с кодом.
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[make(401, &part2)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    let d2 = service.event("delivery");
-    assert_eq!(d2["type"], "sms_edit");
-    assert_eq!(d2["result"], "ok");
-
-    // Обратный случай: код на границе сегмента исчезает при доклейке -> явное снятие inline_keyboard.
-    let drop_part1 = "Ваш код: 1234";
-    let drop_part2 = "Ваш код: 1234567890123456789";
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>2</LocalInbox></response>",
-    );
-    modem(
-        &listener,
-        "50",
-        &page(&[make(402, drop_part1), make(401, &part2)]),
-    );
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    assert_eq!(service.event("delivery")["type"], "sms");
-
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>2</LocalInbox></response>",
-    );
-    modem(
-        &listener,
-        "50",
-        &page(&[make(402, drop_part2), make(401, &part2)]),
-    );
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    assert_eq!(service.event("delivery")["type"], "sms_edit");
-
-    service.stop();
-    proxy_stop.store(true, Ordering::Release);
-    tg_stop.store(true, Ordering::Release);
-    let routes = proxy_handle.join().unwrap();
-    let requests = tg_handle.join().unwrap();
-    assert_eq!(routes.len(), 4);
-    assert_eq!(requests.len(), 4);
-    assert_eq!(
-        requests[0].request_line,
-        format!("POST /bot{TEST_TOKEN}/sendMessage HTTP/1.1")
-    );
-    assert_eq!(
-        requests[1].request_line,
-        format!("POST /bot{TEST_TOKEN}/editMessageText HTTP/1.1")
-    );
-    assert_eq!(
-        requests[2].request_line,
-        format!("POST /bot{TEST_TOKEN}/sendMessage HTTP/1.1")
-    );
-    assert_eq!(
-        requests[3].request_line,
-        format!("POST /bot{TEST_TOKEN}/editMessageText HTTP/1.1")
-    );
-    let p1: Value = serde_json::from_str(&requests[0].body).unwrap();
-    let p2: Value = serde_json::from_str(&requests[1].body).unwrap();
-    assert!(p1.get("reply_markup").is_none());
-    assert!(recover_utf16_entities(&p1).is_empty());
-    assert_eq!(p2["message_id"], 777);
-    assert_eq!(p2["chat_id"], TEST_CHAT_ID);
-    assert!(p2["text"].as_str().unwrap().starts_with(&part2));
-    assert_eq!(p2["link_preview_options"]["is_disabled"], true);
-    assert!(p2.get("parse_mode").is_none());
-    assert_eq!(recover_utf16_entities(&p2), ["004281"]);
-    assert_eq!(recover_entities_by_type(&p2, "bold"), ["MARKER_shop"]);
-    assert_eq!(
-        recover_entities_by_type(&p2, "italic"),
-        ["SIM 0012, 01.03 12:00"]
-    );
-    assert_copy_buttons(&p2, &["004281"]);
-
-    let p3: Value = serde_json::from_str(&requests[2].body).unwrap();
-    let p4: Value = serde_json::from_str(&requests[3].body).unwrap();
-    assert_copy_buttons(&p3, &["1234"]);
-    assert_eq!(p4["message_id"], 778);
-    assert!(recover_utf16_entities(&p4).is_empty());
-    assert_eq!(p4["reply_markup"]["inline_keyboard"], serde_json::json!([]));
+fn multipart_sms(index: u32, sender: &str, text: &str, sms_type: &str) -> String {
+    format!(
+        "<Message><Index>{index}</Index><Phone>MARKER_{sender}</Phone><Smstat>0</Smstat><Content>{text}</Content><Date>2026-03-01 12:00:00</Date><SmsType>{sms_type}</SmsType></Message>"
+    )
 }
 
 #[test]
-fn multipart_edit_markup_fallback_and_deleted_target_do_not_duplicate_or_block() {
-    let tls = tls_fixture("api.telegram.org");
-    let (tg_port, tg_stop, tg_handle) = spawn_scripted_telegram(
-        tls.server_config,
-        vec![
-            // Первая SMS (index=501): sendMessage -> id=801.
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":801}}"#,
-            },
-            // Рост #1 (index=501): editMessageText получает ошибку разметки -> fallback.
-            ServerBehavior::Respond {
-                status: 400,
-                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
-            },
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":801}}"#,
-            },
-            // Рост #2 (index=501): сообщение удалено пользователем -> skipped без sendMessage.
-            ServerBehavior::Respond {
-                status: 400,
-                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#,
-            },
-            // Следующая SMS (index=502): доставляется штатно.
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":802}}"#,
-            },
-        ],
-    );
-    let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
-        target_port: tg_port,
-        expected_auth: None,
-        reject_auth: false,
-    });
-    let (listener, dir) = workspace(proxy_port, &tls.ca_pem, "Europe/Moscow");
-    let service = Service::start(dir.path());
-    modem(
-        &listener,
-        "session",
-        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
-    );
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>0</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["records"], 0);
-
-    let make = |index: u32, text: &str, sms_type: u32| {
-        format!(
-            "<Message><Index>{index}</Index><Phone>MARKER_bank</Phone><Smstat>0</Smstat><Content>{text}</Content><Date>2026-03-01 12:00:00</Date><SmsType>{sms_type}</SmsType></Message>"
-        )
+fn multipart_sms_updates_single_message_and_recomputes_markup_and_buttons() {
+    let ok = |id| ServerBehavior::Respond {
+        status: 200,
+        body: if id == 777 {
+            r#"{"ok":true,"result":{"message_id":777}}"#
+        } else {
+            r#"{"ok":true,"result":{"message_id":778}}"#
+        },
     };
-    let v1 = "Начало длинного сообщения";
-    let v2 = "Начало длинного сообщения. Код: 012345";
-    let v3 = "Начало длинного сообщения. Код: 012345. Хвост";
+    let stand = MultipartStand::start(vec![ok(777), ok(777), ok(778), ok(778)]);
+    let part1 = format!("{} Ваш код", "а".repeat(59));
+    assert_eq!(part1.chars().count(), 67);
+    let part2 = format!("{part1}: 004281 🚀\nВторая строка https://example.invalid/info");
+    // M1: пробелы вокруг SmsType=2 корректно парсятся и включают watch-окно.
+    let m1 = multipart_sms(401, "shop", &part1, " 2 ");
+    let m2 = multipart_sms(401, "shop", &part2, " 2 ");
+    let drop1 = multipart_sms(402, "shop", "Ваш код: 1234", "2");
+    let drop2 = multipart_sms(402, "shop", "Ваш код: 1234567890123456789", "2");
 
-    modem(&listener, "1", &page(&[make(501, v1, 2)]));
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[make(501, v1, 2)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    assert_eq!(service.event("delivery")["type"], "sms");
+    for (check_latest, rows, kind) in [
+        (true, vec![m1], "sms"),
+        (false, vec![m2.clone()], "sms_edit"),
+        (false, vec![drop1, m2.clone()], "sms"),
+        (false, vec![drop2, m2], "sms_edit"),
+    ] {
+        stand.poll(check_latest, &rows);
+        assert_eq!(stand.service.event("sync")["new"], 1);
+        let d = stand.service.event("delivery");
+        assert_eq!(
+            (d["type"].as_str(), d["result"].as_str()),
+            (Some(kind), Some("ok"))
+        );
+    }
 
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
+    let (routes, requests) = stand.finish();
+    assert_eq!((routes.len(), requests.len()), (4, 4));
+    for (req, method) in requests.iter().zip([
+        "sendMessage",
+        "editMessageText",
+        "sendMessage",
+        "editMessageText",
+    ]) {
+        assert_eq!(
+            req.request_line,
+            format!("POST /bot{TEST_TOKEN}/{method} HTTP/1.1")
+        );
+    }
+    let payloads: Vec<Value> = requests
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert!(
+        payloads[0].get("reply_markup").is_none()
+            && recover_utf16_entities(&payloads[0]).is_empty()
     );
-    modem(&listener, "50", &page(&[make(501, v2, 2)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    let edit_ok = service.event("delivery");
-    assert_eq!(edit_ok["type"], "sms_edit");
-    assert_eq!(edit_ok["result"], "ok");
+    assert_eq!(payloads[1]["message_id"], 777);
+    assert_eq!(payloads[1]["chat_id"], TEST_CHAT_ID);
+    assert!(payloads[1]["text"].as_str().unwrap().starts_with(&part2));
+    assert_eq!(payloads[1]["link_preview_options"]["is_disabled"], true);
+    assert!(payloads[1].get("parse_mode").is_none());
+    assert_eq!(recover_utf16_entities(&payloads[1]), ["004281"]);
+    assert_eq!(
+        recover_entities_by_type(&payloads[1], "bold"),
+        ["MARKER_shop"]
+    );
+    assert_eq!(
+        recover_entities_by_type(&payloads[1], "italic"),
+        ["SIM 0012, 01.03 12:00"]
+    );
+    assert_copy_buttons(&payloads[1], &["004281"]);
 
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
+    assert_copy_buttons(&payloads[2], &["1234"]);
+    assert_eq!(payloads[3]["message_id"], 778);
+    assert!(recover_utf16_entities(&payloads[3]).is_empty());
+    assert_eq!(
+        payloads[3]["reply_markup"]["inline_keyboard"],
+        serde_json::json!([])
     );
-    modem(&listener, "50", &page(&[make(501, v3, 2)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    let edit_skipped = service.event("delivery");
-    assert_eq!(edit_skipped["type"], "sms_edit");
-    assert_eq!(edit_skipped["result"], "skipped");
-    assert_eq!(edit_skipped["reason"], "edit_target_unavailable");
-    assert_eq!(edit_skipped["queue_depth"], 0);
+}
 
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>2</LocalInbox></response>",
-    );
-    modem(
-        &listener,
-        "50",
-        &page(&[make(502, "следующая", 1), make(501, v3, 2)]),
-    );
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    let next_sms = service.event("delivery");
-    assert_eq!(next_sms["type"], "sms");
-    assert_eq!(next_sms["result"], "ok");
-    assert_eq!(next_sms["queue_depth"], 0);
+#[test]
+fn multipart_edit_failures_recover_and_never_duplicate_or_block() {
+    let stand = MultipartStand::start(vec![
+        // 1) v1 -> sendMessage (id=801).
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":801}}"#,
+        },
+        // 2-3) v2 -> edit markup fallback -> ok.
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: BUTTON_COPY_TEXT_INVALID"}"#,
+        },
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":801}}"#,
+        },
+        // 4-6) v3 -> DropAfterRequest (response_lost) -> retry with markup -> not_modified (ok) + recovery summary.
+        ServerBehavior::DropAfterRequest,
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same"}"#,
+        },
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true}"#,
+        },
+        // 7) v4 -> message to edit not found -> skipped без повторного sendMessage.
+        ServerBehavior::Respond {
+            status: 400,
+            body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}"#,
+        },
+        // 8) Следующая SMS (index=502) доставляется штатно.
+        ServerBehavior::Respond {
+            status: 200,
+            body: r#"{"ok":true,"result":{"message_id":802}}"#,
+        },
+    ]);
 
-    service.stop();
-    proxy_stop.store(true, Ordering::Release);
-    tg_stop.store(true, Ordering::Release);
-    proxy_handle.join().unwrap();
-    let requests = tg_handle.join().unwrap();
-    assert_eq!(requests.len(), 5);
-    assert!(requests[0].request_line.contains("/sendMessage "));
-    assert!(requests[1].request_line.contains("/editMessageText "));
-    assert!(requests[2].request_line.contains("/editMessageText "));
-    assert!(requests[3].request_line.contains("/editMessageText "));
-    assert!(requests[4].request_line.contains("/sendMessage "));
+    let v1 = multipart_sms(501, "bank", "Начало сообщения", "2");
+    let v2 = multipart_sms(501, "bank", "Начало сообщения. Код: 012345", "2");
+    let v3 = multipart_sms(501, "bank", "Начало сообщения. Код: 012345. Часть 3", "2");
+    let v4 = multipart_sms(
+        501,
+        "bank",
+        "Начало сообщения. Код: 012345. Часть 3. Хвост",
+        "2",
+    );
+    let next = multipart_sms(502, "bank", "следующая", "1");
+
+    stand.poll(true, &[v1]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    assert_eq!(stand.service.event("delivery")["type"], "sms");
+
+    stand.poll(false, &[v2]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let edit_ok = stand.service.event("delivery");
+    assert_eq!(
+        (edit_ok["type"].as_str(), edit_ok["result"].as_str()),
+        (Some("sms_edit"), Some("ok"))
+    );
+
+    stand.poll(false, &[v3]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let edit_err = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            edit_err["type"].as_str(),
+            edit_err["error"].as_str(),
+            edit_err["attempt"].as_u64()
+        ),
+        (Some("sms_edit"), Some("response_lost"), Some(1))
+    );
+    let edit_rec = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            edit_rec["type"].as_str(),
+            edit_rec["result"].as_str(),
+            edit_rec["attempt"].as_u64()
+        ),
+        (Some("sms_edit"), Some("ok"), Some(2))
+    );
+    assert_eq!(
+        stand.service.next_event_within("recovery", TIMEOUT)["type"],
+        "delivery_summary"
+    );
+
+    stand.poll(false, std::slice::from_ref(&v4));
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let skipped = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            skipped["type"].as_str(),
+            skipped["result"].as_str(),
+            skipped["reason"].as_str(),
+            skipped["queue_depth"].as_u64()
+        ),
+        (
+            Some("sms_edit"),
+            Some("skipped"),
+            Some("edit_target_unavailable"),
+            Some(0)
+        )
+    );
+
+    stand.poll(false, &[next, v4]);
+    assert_eq!(stand.service.event("sync")["new"], 1);
+    let next_ev = stand.service.next_event_within("delivery", TIMEOUT);
+    assert_eq!(
+        (
+            next_ev["type"].as_str(),
+            next_ev["result"].as_str(),
+            next_ev["queue_depth"].as_u64()
+        ),
+        (Some("sms"), Some("ok"), Some(0))
+    );
+
+    let (_, requests) = stand.finish();
+    assert_eq!(requests.len(), 8);
+    let methods: Vec<&str> = requests
+        .iter()
+        .map(|r| {
+            if r.request_line.contains("/editMessageText ") {
+                "edit"
+            } else {
+                "send"
+            }
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "send", "edit", "edit", "edit", "edit", "send", "edit", "send"
+        ]
+    );
     let fallback: Value = serde_json::from_str(&requests[2].body).unwrap();
     assert_eq!(fallback["message_id"], 801);
-    assert!(fallback.get("entities").is_none());
-    assert!(fallback.get("reply_markup").is_none());
-    let next_body: Value = serde_json::from_str(&requests[4].body).unwrap();
+    assert!(fallback.get("entities").is_none() && fallback.get("reply_markup").is_none());
+    let retried: Value = serde_json::from_str(&requests[4].body).unwrap();
+    assert_eq!(recover_utf16_entities(&retried), ["012345"]);
+    assert_copy_buttons(&retried, &["012345"]);
+    let summary: Value = serde_json::from_str(&requests[5].body).unwrap();
+    assert_service_blockquote(&summary);
+    let next_body: Value = serde_json::from_str(&requests[7].body).unwrap();
     assert!(
         next_body["text"]
             .as_str()
             .unwrap()
             .starts_with("следующая\n\n")
     );
-}
-
-#[test]
-fn multipart_edit_response_lost_then_not_modified_recovers_without_fallback() {
-    let tls = tls_fixture("api.telegram.org");
-    let (tg_port, tg_stop, tg_handle) = spawn_scripted_telegram(
-        tls.server_config,
-        vec![
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true,"result":{"message_id":901}}"#,
-            },
-            ServerBehavior::DropAfterRequest,
-            ServerBehavior::Respond {
-                status: 400,
-                body: r#"{"ok":false,"error_code":400,"description":"Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message"}"#,
-            },
-            ServerBehavior::Respond {
-                status: 200,
-                body: r#"{"ok":true}"#,
-            },
-        ],
-    );
-    let (proxy_port, proxy_stop, proxy_handle) = spawn_socks5_proxy(ProxyMode::Forward {
-        target_port: tg_port,
-        expected_auth: None,
-        reject_auth: false,
-    });
-    let (listener, dir) = workspace(proxy_port, &tls.ca_pem, "Europe/Moscow");
-    let service = Service::start(dir.path());
-    modem(
-        &listener,
-        "session",
-        "<response><SesInfo>MARKER_session</SesInfo><TokInfo>MARKER_token</TokInfo></response>",
-    );
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>0</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["records"], 0);
-
-    let make = |text: &str| {
-        format!(
-            "<Message><Index>601</Index><Phone>MARKER_bank</Phone><Smstat>0</Smstat><Content>{text}</Content><Date>2026-03-01 12:00:00</Date><SmsType>2</SmsType></Message>"
-        )
-    };
-    let v1 = "Начало составного сообщения";
-    let v2 = "Начало составного сообщения. Код: 004281";
-
-    modem(&listener, "1", &page(&[make(v1)]));
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[make(v1)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-    assert_eq!(service.event("delivery")["type"], "sms");
-
-    modem(
-        &listener,
-        "count",
-        "<response><LocalInbox>1</LocalInbox></response>",
-    );
-    modem(&listener, "50", &page(&[make(v2)]));
-    modem(&listener, "status", "<response/>");
-    assert_eq!(service.event("sync")["new"], 1);
-
-    let edit_err = service.next_event_within("delivery", Duration::from_secs(5));
-    assert_eq!(edit_err["type"], "sms_edit");
-    assert_eq!(edit_err["result"], "error");
-    assert_eq!(edit_err["error"], "response_lost");
-    assert_eq!(edit_err["attempt"], 1);
-
-    let edit_ok = service.next_event_within("delivery", Duration::from_secs(5));
-    assert_eq!(edit_ok["type"], "sms_edit");
-    assert_eq!(edit_ok["result"], "ok");
-    assert_eq!(edit_ok["attempt"], 2);
-    assert_eq!(edit_ok["queue_depth"], 0);
-
-    let recovery = service.next_event_within("recovery", Duration::from_secs(5));
-    assert_eq!(recovery["type"], "delivery_summary");
-
-    service.stop();
-    proxy_stop.store(true, Ordering::Release);
-    tg_stop.store(true, Ordering::Release);
-    proxy_handle.join().unwrap();
-    let requests = tg_handle.join().unwrap();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[0].request_line.contains("/sendMessage "));
-    assert!(requests[1].request_line.contains("/editMessageText "));
-    assert!(requests[2].request_line.contains("/editMessageText "));
-    assert!(requests[3].request_line.contains("/sendMessage "));
-    let edit1: Value = serde_json::from_str(&requests[1].body).unwrap();
-    let edit2: Value = serde_json::from_str(&requests[2].body).unwrap();
-    assert_eq!(edit1["message_id"], 901);
-    assert_eq!(edit2["message_id"], 901);
-    assert_eq!(recover_utf16_entities(&edit1), ["004281"]);
-    assert_eq!(recover_utf16_entities(&edit2), ["004281"]);
-    assert_copy_buttons(&edit2, &["004281"]);
-    let summary: Value = serde_json::from_str(&requests[3].body).unwrap();
-    assert_service_blockquote(&summary);
 }

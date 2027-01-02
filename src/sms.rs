@@ -4,7 +4,7 @@ use crate::{
     Filters,
     hilink::Sms,
     sms_codes,
-    telegram::{EntityKind, MessageId, OutgoingMarkup, TextEntity, entity_for_byte_range},
+    telegram::{EntityKind, OutgoingMarkup, TextEntity, entity_for_byte_range},
 };
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use ring::digest::{Context, SHA256};
@@ -17,18 +17,7 @@ use std::{
 const MULTIPART_WATCH_WINDOW: Duration = Duration::from_secs(5);
 const INITIAL_MULTIPART_FRESH_SECS: i64 = 60;
 
-#[derive(Clone, Default)]
-pub(crate) struct MessageSlot(Arc<OnceLock<MessageId>>);
-
-impl MessageSlot {
-    pub fn get(&self) -> Option<MessageId> {
-        self.0.get().copied()
-    }
-
-    pub fn set(&self, id: MessageId) {
-        let _ = self.0.set(id);
-    }
-}
+pub(crate) type MessageSlot = Arc<OnceLock<i64>>;
 
 fn hash_fields(fields: &[&str]) -> [u8; 32] {
     let mut digest = Context::new(&SHA256);
@@ -36,12 +25,6 @@ fn hash_fields(fields: &[&str]) -> [u8; 32] {
         digest.update(&(field.len() as u64).to_be_bytes());
         digest.update(field.as_bytes());
     }
-    digest.finish().as_ref().try_into().unwrap()
-}
-
-fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut digest = Context::new(&SHA256);
-    digest.update(bytes);
     digest.finish().as_ref().try_into().unwrap()
 }
 
@@ -224,23 +207,44 @@ impl<'a> Formatter<'a> {
     }
 }
 
-enum MultipartAction {
-    Deliver(MessageSlot),
-    Suppress,
-}
-
 struct TrackedMultipart {
     sender_date_hash: [u8; 32],
     content_len: usize,
     content_hash: [u8; 32],
-    action: MultipartAction,
-    watch_until: Instant,
+    slot: Option<MessageSlot>,
+}
+
+impl TrackedMultipart {
+    fn new(sms: &Sms, slot: Option<MessageSlot>) -> Self {
+        Self {
+            sender_date_hash: hash_fields(&[&sms.sender, &sms.date]),
+            content_len: sms.content.len(),
+            content_hash: hash_fields(&[&sms.content]),
+            slot,
+        }
+    }
+
+    fn try_grow(&mut self, sms: &Sms) -> bool {
+        if self.sender_date_hash != hash_fields(&[&sms.sender, &sms.date])
+            || sms.content.len() <= self.content_len
+            || !sms
+                .content
+                .get(..self.content_len)
+                .is_some_and(|prefix| hash_fields(&[prefix]) == self.content_hash)
+        {
+            return false;
+        }
+        self.content_len = sms.content.len();
+        self.content_hash = hash_fields(&[&sms.content]);
+        true
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Inbox {
     seen: HashSet<Identity>,
     multipart: HashMap<u32, TrackedMultipart>,
+    watch_until: Option<Instant>,
     latest: Option<Identity>,
     pub initialized: bool,
 }
@@ -262,7 +266,7 @@ impl Inbox {
     }
 
     pub fn is_watching_multipart(&self, now: Instant) -> bool {
-        self.multipart.values().any(|entry| now < entry.watch_until)
+        !self.multipart.is_empty() && self.watch_until.is_some_and(|until| now < until)
     }
 
     pub fn accept(
@@ -278,6 +282,9 @@ impl Inbox {
         if complete_snapshot && !self.multipart.is_empty() {
             let present: HashSet<u32> = page.iter().map(|sms| sms.index).collect();
             self.multipart.retain(|idx, _| present.contains(idx));
+            if self.multipart.is_empty() {
+                self.watch_until = None;
+            }
         }
         self.latest = page.first().map(Sms::identity);
         let mut batch = Batch::default();
@@ -285,74 +292,54 @@ impl Inbox {
             if !self.seen.insert(sms.identity()) {
                 continue;
             }
+            batch.new += 1;
             let is_multipart =
                 sms.is_multipart() && !sms.date.trim().is_empty() && !sms.content.is_empty();
             if is_multipart
                 && let Some(entry) = self.multipart.get_mut(&sms.index)
-                && entry.sender_date_hash == hash_fields(&[&sms.sender, &sms.date])
-                && entry.content_len > 0
-                && sms.content.len() > entry.content_len
-                && sms
-                    .content
-                    .get(..entry.content_len)
-                    .is_some_and(|prefix| hash_bytes(prefix.as_bytes()) == entry.content_hash)
+                && entry.try_grow(&sms)
             {
-                batch.new += 1;
-                entry.content_len = sms.content.len();
-                entry.content_hash = hash_bytes(sms.content.as_bytes());
                 if filters.excludes(&sms.sender) {
                     batch.excluded += 1;
-                } else if let MultipartAction::Deliver(slot) = &entry.action {
-                    entry.watch_until = detected + MULTIPART_WATCH_WINDOW;
-                    batch
-                        .pending
-                        .push(format.notification(sms, now, detected, Some(slot.clone())));
+                } else if let Some(slot) = &entry.slot {
+                    self.watch_until = Some(detected + MULTIPART_WATCH_WINDOW);
+                    batch.pending.push(format.notification(
+                        sms,
+                        now,
+                        detected,
+                        Some(Arc::clone(slot)),
+                    ));
                 }
                 continue;
             }
             self.multipart.remove(&sms.index);
-            batch.new += 1;
             let excluded = filters.excludes(&sms.sender);
             let deliver = !excluded && (self.initialized || sms.unread);
             if excluded {
                 batch.excluded += 1;
             }
-            if is_multipart {
-                let slot = deliver.then(MessageSlot::default);
-                let action = match &slot {
-                    Some(s) => MultipartAction::Deliver(s.clone()),
-                    None => MultipartAction::Suppress,
-                };
+            let slot = if is_multipart {
+                let slot = deliver.then(|| Arc::new(OnceLock::new()));
                 // Подавленные и старые составные записи на старте не должны запускать полные снимки.
-                let watch_until = if deliver
+                if deliver
                     && (self.initialized
                         || format.received(&sms.date, now).is_none_or(|ts| {
                             now.as_second().saturating_sub(ts.as_second())
                                 <= INITIAL_MULTIPART_FRESH_SECS
-                        })) {
-                    detected + MULTIPART_WATCH_WINDOW
-                } else {
-                    detected
-                };
-                self.multipart.insert(
-                    sms.index,
-                    TrackedMultipart {
-                        sender_date_hash: hash_fields(&[&sms.sender, &sms.date]),
-                        content_len: sms.content.len(),
-                        content_hash: hash_bytes(sms.content.as_bytes()),
-                        action,
-                        watch_until,
-                    },
-                );
-                if deliver {
-                    batch
-                        .pending
-                        .push(format.notification(sms, now, detected, slot));
+                        }))
+                {
+                    self.watch_until = Some(detected + MULTIPART_WATCH_WINDOW);
                 }
-            } else if deliver {
+                self.multipart
+                    .insert(sms.index, TrackedMultipart::new(&sms, slot.clone()));
+                slot
+            } else {
+                None
+            };
+            if deliver {
                 batch
                     .pending
-                    .push(format.notification(sms, now, detected, None));
+                    .push(format.notification(sms, now, detected, slot));
             }
         }
         // При смешанных датах попарное сравнение с порядком модема было бы нетранзитивным.
@@ -591,75 +578,114 @@ mod tests {
         }
     }
 
+    struct TestInbox {
+        config: crate::Config,
+        inbox: Inbox,
+        start: Instant,
+        now: Timestamp,
+    }
+
+    impl TestInbox {
+        fn new(excluded: &[&str]) -> Self {
+            let mut config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
+            config
+                .filters
+                .excluded_senders
+                .extend(excluded.iter().map(|s| (*s).into()));
+            Self {
+                config,
+                inbox: Inbox::default(),
+                start: Instant::now(),
+                now: "2026-03-01T10:00:00Z".parse().unwrap(),
+            }
+        }
+
+        fn live() -> Self {
+            let mut test = Self::new(&[]);
+            test.accept(vec![], true, 0);
+            test
+        }
+
+        fn accept(&mut self, page: Vec<Sms>, complete: bool, offset_secs: u64) -> Batch {
+            let format = Formatter::new(&self.config).unwrap();
+            let offset = Duration::from_secs(offset_secs);
+            self.inbox.accept(
+                page,
+                complete,
+                &self.config.filters,
+                &format,
+                self.now + offset,
+                self.start + offset,
+            )
+        }
+
+        fn watching(&self, offset_secs: u64) -> bool {
+            self.inbox
+                .is_watching_multipart(self.start + Duration::from_secs(offset_secs))
+        }
+    }
+
+    fn slot_id(batch: &Batch) -> Option<i64> {
+        batch.pending[0]
+            .message_slot
+            .as_ref()
+            .and_then(|s| s.get().copied())
+    }
+
     #[test]
     fn multipart_growth_shares_slot_and_extends_watch_window() {
-        let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
-        let format = Formatter::new(&config).unwrap();
-        let mut inbox = Inbox::default();
-        let start = Instant::now();
-        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
-        inbox.accept(vec![], true, &config.filters, &format, now, start);
-
+        let mut t = TestInbox::live();
         let part1 = "а".repeat(67);
         let part2 = format!("{part1}{}", "б".repeat(67));
         let part3 = format!("{part2}{}", "в".repeat(67));
         let part4 = format!("{part3}конец!");
 
-        let b1 = inbox.accept(
+        let b1 = t.accept(
             vec![multipart(10, "Shop", "2026-03-01 13:00:00", &part1, true)],
             true,
-            &config.filters,
-            &format,
-            now,
-            start,
+            0,
         );
         assert_eq!(b1.pending.len(), 1);
-        let slot1 = b1.pending[0].message_slot.clone().expect("ожидался слот");
-        slot1.set(MessageId::new(777).unwrap());
-        assert!(inbox.is_watching_multipart(start + Duration::from_secs(4)));
-        assert!(!inbox.is_watching_multipart(start + Duration::from_secs(5)));
+        b1.pending[0]
+            .message_slot
+            .as_ref()
+            .unwrap()
+            .set(777)
+            .unwrap();
+        assert!(t.watching(4) && !t.watching(5));
 
         for (offset, text) in [(2, &part2), (6, &part3), (30, &part4)] {
-            let at = start + Duration::from_secs(offset);
-            let batch = inbox.accept(
+            let batch = t.accept(
                 vec![multipart(10, "Shop", "2026-03-01 13:00:00", text, true)],
                 offset != 30,
-                &config.filters,
-                &format,
-                now + Duration::from_secs(offset),
-                at,
+                offset,
             );
-            assert_eq!(batch.new, 1);
-            assert_eq!(batch.pending.len(), 1);
             assert_eq!(
-                batch.pending[0]
-                    .message_slot
-                    .as_ref()
-                    .and_then(MessageSlot::get),
-                MessageId::new(777)
+                (batch.new, batch.pending.len(), slot_id(&batch)),
+                (1, 1, Some(777))
             );
-            assert!(inbox.is_watching_multipart(at + Duration::from_secs(4)));
-            assert!(!inbox.is_watching_multipart(at + Duration::from_secs(5)));
+            assert!(t.watching(offset + 4) && !t.watching(offset + 5));
         }
     }
 
     #[test]
-    fn multipart_slot_resets_on_reuse_or_confirmed_removal() {
-        let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
-        let format = Formatter::new(&config).unwrap();
-        let mut inbox = Inbox::default();
-        let start = Instant::now();
-        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
-        inbox.accept(vec![], true, &config.filters, &format, now, start);
+    fn multipart_slot_resets_on_reuse_removal_and_edge_inputs() {
+        let mut t = TestInbox::live();
+        let b0 = t.accept(
+            vec![multipart(5, "Bank", "2026-03-01 13:00:00", "Начало", true)],
+            true,
+            0,
+        );
+        b0.pending[0]
+            .message_slot
+            .as_ref()
+            .unwrap()
+            .set(10)
+            .unwrap();
 
-        let initial = multipart(5, "Bank", "2026-03-01 13:00:00", "Начало", true);
-        let b0 = inbox.accept(vec![initial], true, &config.filters, &format, now, start);
-        let slot0 = b0.pending[0].message_slot.clone().unwrap();
-        slot0.set(MessageId::new(10).unwrap());
-
-        // Неполный снимок без записи не сбрасывает слот.
-        inbox.accept(vec![], false, &config.filters, &format, now, start);
-        let continued = inbox.accept(
+        // Неполный снимок без записи не сбрасывает слот; подтверждённое исчезновение сбрасывает.
+        t.accept(vec![], false, 0);
+        let cont = t.accept(
             vec![multipart(
                 5,
                 "Bank",
@@ -668,22 +694,13 @@ mod tests {
                 true,
             )],
             false,
-            &config.filters,
-            &format,
-            now,
-            start + Duration::from_secs(1),
+            1,
         );
-        assert_eq!(
-            continued.pending[0]
-                .message_slot
-                .as_ref()
-                .and_then(MessageSlot::get),
-            MessageId::new(10)
-        );
+        assert_eq!(slot_id(&cont), Some(10));
 
-        // Подтверждённое исчезновение на полном снимке сбрасывает слот.
-        inbox.accept(vec![], true, &config.filters, &format, now, start);
-        let reused = inbox.accept(
+        t.accept(vec![], true, 1);
+        assert!(!t.watching(2));
+        let reused = t.accept(
             vec![multipart(
                 5,
                 "Bank",
@@ -692,110 +709,135 @@ mod tests {
                 true,
             )],
             true,
-            &config.filters,
-            &format,
-            now,
-            start + Duration::from_secs(2),
+            2,
         );
-        assert_eq!(
-            reused.pending[0]
-                .message_slot
-                .as_ref()
-                .and_then(MessageSlot::get),
-            None
-        );
+        assert_eq!(slot_id(&reused), None);
         reused.pending[0]
             .message_slot
             .as_ref()
             .unwrap()
-            .set(MessageId::new(20).unwrap());
+            .set(20)
+            .unwrap();
 
-        // Другой текст (не префикс), другая дата, другой отправитель и SmsType=1 дают новый слот.
-        for (i, candidate) in [
-            multipart(
-                5,
-                "Bank",
-                "2026-03-01 13:00:00",
-                "Совсем другое сообщение",
-                true,
-            ),
+        // Другой текст (не префикс), дата, отправитель и SmsType=1 сбрасывают старый слот (M3).
+        let replacements = [
+            multipart(5, "Bank", "2026-03-01 13:00:00", "Другой текст", true),
             multipart(
                 5,
                 "Bank",
                 "2026-03-01 13:00:01",
-                "Совсем другое сообщение и продолжение",
+                "Другой текст и хвост",
                 true,
             ),
             multipart(
                 5,
                 "Other",
                 "2026-03-01 13:00:01",
-                "Совсем другое сообщение и продолжение ещё",
+                "Другой текст и хвост 2",
                 true,
             ),
             Sms {
                 index: 5,
                 sender: "Other".into(),
                 date: "2026-03-01 13:00:01".into(),
-                content: "Совсем другое сообщение и продолжение ещё больше".into(),
+                content: "Обычная".into(),
                 unread: true,
                 sms_type: Some(1),
             },
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let expected_slot = candidate.is_multipart();
-            let b = inbox.accept(
-                vec![candidate],
+            // Возврат SmsType=2 с прежним префиксом после SmsType=1 обязан получить новый пустой слот.
+            multipart(
+                5,
+                "Other",
+                "2026-03-01 13:00:01",
+                "Другой текст и хвост 2 и 3",
                 true,
-                &config.filters,
-                &format,
-                now,
-                start + Duration::from_secs(3 + i as u64),
-            );
+            ),
+        ];
+        for (i, candidate) in replacements.into_iter().enumerate() {
+            let expected_slot = candidate.is_multipart();
+            let b = t.accept(vec![candidate], true, 3 + i as u64);
             assert_eq!(b.pending.len(), 1);
             assert_eq!(b.pending[0].message_slot.is_some(), expected_slot);
-            assert_eq!(
-                b.pending[0]
-                    .message_slot
-                    .as_ref()
-                    .and_then(MessageSlot::get),
-                None
-            );
-            // Заполняем созданный слот, чтобы следующая итерация не была тавтологичной.
+            assert_eq!(slot_id(&b), None);
             if let Some(slot) = &b.pending[0].message_slot {
-                slot.set(MessageId::new(21 + i as i64).unwrap());
+                slot.set(21 + i as i64).unwrap();
             }
         }
+
+        // M2: пробельная Date не считается составной; M3: невалидная граница UTF-8 (2 байта внутри 4-байтового 🚀) не паникует.
+        let mut t2 = TestInbox::live();
+        let ws1 = t2.accept(vec![multipart(11, "W", "   \t ", "Пробел", true)], true, 0);
+        assert!(ws1.pending[0].message_slot.is_none() && !t2.watching(0));
+        let ws2 = t2.accept(
+            vec![multipart(11, "W", "   \t ", "Пробел и хвост", true)],
+            true,
+            1,
+        );
+        assert!(ws2.pending[0].message_slot.is_none());
+
+        let u1 = t2.accept(
+            vec![multipart(12, "U", "2026-03-01 13:00:00", "а", true)],
+            true,
+            2,
+        );
+        u1.pending[0]
+            .message_slot
+            .as_ref()
+            .unwrap()
+            .set(30)
+            .unwrap();
+        let u2 = t2.accept(
+            vec![multipart(12, "U", "2026-03-01 13:00:00", "🚀", true)],
+            true,
+            3,
+        );
+        assert_eq!(slot_id(&u2), None);
+        u2.pending[0]
+            .message_slot
+            .as_ref()
+            .unwrap()
+            .set(31)
+            .unwrap();
+        let u3 = t2.accept(
+            vec![multipart(12, "U", "2026-03-01 13:00:00", "🚀 финал", true)],
+            true,
+            4,
+        );
+        assert_eq!(slot_id(&u3), Some(31));
+
+        // M9: пустой Content при SmsType=2 никогда не взводит окно watch_until.
+        let mut t3 = TestInbox::live();
+        let empty = t3.accept(
+            vec![multipart(40, "E", "2026-03-01 13:00:00", "", true)],
+            true,
+            0,
+        );
+        assert_eq!(empty.pending.len(), 1);
+        assert!(empty.pending[0].message_slot.is_none() && !t3.watching(0));
     }
 
     #[test]
-    fn multipart_initial_sync_preserves_selection_and_watch_policy() {
-        let config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
-        let format = Formatter::new(&config).unwrap();
-        let start = Instant::now();
-        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
-
+    fn multipart_initial_sync_and_suppressed_watch_policy() {
         // Старая непрочитанная SmsType=2 на старте не включает 5 с окно, но отслеживает поздний рост.
-        let mut inbox_old = Inbox::default();
-        let old_batch = inbox_old.accept(
+        let mut old = TestInbox::new(&[]);
+        let b0 = old.accept(
             vec![
                 multipart(2, "Shop", "2026-03-01 12:58:00", "старая часть", true),
                 multipart(1, "Shop", "2026-03-01 12:58:00", "прочитанная", false),
             ],
             true,
-            &config.filters,
-            &format,
-            now,
-            start,
+            0,
         );
-        assert!(!inbox_old.is_watching_multipart(start));
-        assert_eq!(old_batch.pending.len(), 1);
-        let old_slot = old_batch.pending[0].message_slot.clone().unwrap();
-        old_slot.set(MessageId::new(55).unwrap());
+        assert!(!old.watching(0));
+        assert_eq!(b0.pending.len(), 1);
+        b0.pending[0]
+            .message_slot
+            .as_ref()
+            .unwrap()
+            .set(55)
+            .unwrap();
 
-        let grown = inbox_old.accept(
+        let grown = old.accept(
             vec![
                 multipart(
                     2,
@@ -813,24 +855,14 @@ mod tests {
                 ),
             ],
             true,
-            &config.filters,
-            &format,
-            now + Duration::from_secs(2),
-            start + Duration::from_secs(2),
+            2,
         );
-        assert_eq!(grown.pending.len(), 1);
-        assert_eq!(
-            grown.pending[0]
-                .message_slot
-                .as_ref()
-                .and_then(MessageSlot::get),
-            MessageId::new(55)
-        );
-        assert!(inbox_old.is_watching_multipart(start + Duration::from_secs(6)));
+        assert_eq!((grown.pending.len(), slot_id(&grown)), (1, Some(55)));
+        assert!(old.watching(6));
 
-        // Свежая (<= 60 с) SmsType=2 на старте сразу включает 5 с окно.
-        let mut inbox_fresh = Inbox::default();
-        inbox_fresh.accept(
+        // Свежая (<= 60 с) непрочитанная SmsType=2 на старте сразу включает 5 с окно.
+        let mut fresh = TestInbox::new(&[]);
+        fresh.accept(
             vec![multipart(
                 3,
                 "Shop",
@@ -839,88 +871,101 @@ mod tests {
                 true,
             )],
             true,
-            &config.filters,
-            &format,
-            now,
-            start,
+            0,
         );
-        assert!(inbox_fresh.is_watching_multipart(start + Duration::from_secs(4)));
-        assert!(!inbox_fresh.is_watching_multipart(start + Duration::from_secs(5)));
-    }
+        assert!(fresh.watching(4) && !fresh.watching(5));
 
-    #[test]
-    fn suppressed_and_excluded_multipart_sms_never_arm_watch_window() {
-        let mut config = crate::Config::parse(include_str!("../config.example.toml")).unwrap();
-        config.filters.excluded_senders.push("Muted".into());
-        let format = Formatter::new(&config).unwrap();
-        let start = Instant::now();
-        let now: Timestamp = "2026-03-01T10:00:00Z".parse().unwrap();
-
-        let mut inbox = Inbox::default();
-        let initial = inbox.accept(
+        // Прочитанные на старте и исключённые отправители никогда не включают и не продлевают окно.
+        let mut muted = TestInbox::new(&["Muted"]);
+        let init = muted.accept(
             vec![
                 multipart(3, "Shop", "2026-03-01 12:59:45", "свежая", false),
                 multipart(2, "Shop", "1970-01-01 03:00:00", "эпоха", false),
                 multipart(1, "Shop", "broken", "битая", false),
             ],
             true,
-            &config.filters,
-            &format,
-            now,
-            start,
+            0,
         );
-        assert!(initial.pending.is_empty());
-        assert!(!inbox.is_watching_multipart(start));
+        assert!(init.pending.is_empty() && !muted.watching(0));
 
-        // Живое поступление от исключённого отправителя тоже не включает окно.
-        let t1 = start + Duration::from_secs(1);
-        let excluded = inbox.accept(
+        let excl = muted.accept(
             vec![multipart(4, "MUTED", "2026-03-01 13:00:01", "спам", true)],
             false,
-            &config.filters,
-            &format,
-            now + Duration::from_secs(1),
-            t1,
+            1,
         );
-        assert!(excluded.pending.is_empty());
-        assert_eq!(excluded.excluded, 1);
-        assert!(!inbox.is_watching_multipart(t1));
+        assert!(excl.pending.is_empty() && excl.excluded == 1 && !muted.watching(1));
 
-        // Рост всех подавленных и исключённых записей оставляет окно выключенным.
-        let t2 = start + Duration::from_secs(2);
-        let grown = inbox.accept(
+        let grown_muted = muted.accept(
             vec![
-                multipart(
-                    4,
-                    "MUTED",
-                    "2026-03-01 13:00:01",
-                    "спам и продолжение",
-                    true,
-                ),
-                multipart(
-                    3,
-                    "Shop",
-                    "2026-03-01 12:59:45",
-                    "свежая и продолжение",
-                    false,
-                ),
-                multipart(
-                    2,
-                    "Shop",
-                    "1970-01-01 03:00:00",
-                    "эпоха и продолжение",
-                    false,
-                ),
-                multipart(1, "Shop", "broken", "битая и продолжение", false),
+                multipart(4, "MUTED", "2026-03-01 13:00:01", "спам и хвост", true),
+                multipart(3, "Shop", "2026-03-01 12:59:45", "свежая и хвост", false),
+                multipart(2, "Shop", "1970-01-01 03:00:00", "эпоха и хвост", false),
+                multipart(1, "Shop", "broken", "битая и хвост", false),
             ],
             true,
-            &config.filters,
-            &format,
-            now + Duration::from_secs(2),
-            t2,
+            2,
         );
-        assert!(grown.pending.is_empty());
-        assert_eq!(grown.excluded, 1);
-        assert!(!inbox.is_watching_multipart(t2));
+        assert!(grown_muted.pending.is_empty() && grown_muted.excluded == 1 && !muted.watching(2));
+    }
+
+    #[test]
+    fn prop_multipart_growth_markup_utf16_and_button_invariants() {
+        let mut state = 0x5EED_CAFE_BABE_1234u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let fragments = [
+            "Привет ",
+            "🚀🔥",
+            "\u{200F}RTL ",
+            "Код: 0042",
+            "81",
+            " OTP: 123456 ",
+            "G-987654 ",
+            "Карта *4321 ",
+            "Сумма 1500 ₽. ",
+            "Повтор: 004281 ",
+            "\n@example.invalid #123456",
+            "999999999999",
+        ];
+        let senders = ["Bank", "Код 999999 🚀", "Магазин", "\u{200F}Sender"];
+        for _ in 0..250 {
+            let sender = senders[next() as usize % senders.len()];
+            let mut body = String::new();
+            for _ in 0..(2 + next() as usize % 4) {
+                body.push_str(fragments[next() as usize % fragments.len()]);
+                let full_text = format!("{body}\n\n{sender}, SIM 0012, 01.03 12:00");
+                let extraction = sms_codes::extract(&body);
+                let markup = sms_codes::build_markup(&full_text, 0, &body, &extraction);
+                if extraction.matches.is_empty() {
+                    assert!(markup.is_none());
+                    continue;
+                }
+                let markup = markup.unwrap();
+                let units: Vec<u16> = full_text.encode_utf16().collect();
+                let body_utf16 = body.encode_utf16().count();
+                let mut prev_end = 0;
+                for (entity, m) in markup.entities.iter().zip(&extraction.matches) {
+                    assert!(entity.length > 0 && entity.offset >= prev_end);
+                    assert!(entity.offset + entity.length <= body_utf16);
+                    let got =
+                        String::from_utf16(&units[entity.offset..entity.offset + entity.length])
+                            .unwrap();
+                    assert_eq!(Some(got.as_str()), m.slice(&body));
+                    prev_end = entity.offset + entity.length;
+                }
+                let mut seen = HashSet::new();
+                let expected: Vec<&str> = extraction
+                    .matches
+                    .iter()
+                    .filter(|m| seen.insert(m.copy_value.as_str()))
+                    .map(|m| m.copy_value.as_str())
+                    .collect();
+                assert_eq!(markup.copy_buttons, expected);
+            }
+        }
     }
 }

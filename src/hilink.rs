@@ -4,7 +4,7 @@ use roxmltree::{Document, Node};
 use std::time::Duration;
 use ureq::Agent;
 
-const PAGE_SIZE: usize = 50;
+pub(crate) const PAGE_SIZE: usize = 50;
 const TOKEN: &str = "__RequestVerificationToken";
 const SESSION: &str = "/api/webserver/SesTokInfo";
 const STATUS: &str = "/api/monitoring/status";
@@ -463,6 +463,7 @@ mod tests {
         assert_eq!(sms.sms_type, None);
         for (raw_tag, expected) in [
             ("<SmsType>2</SmsType>", Some(2)),
+            ("<SmsType> 2 </SmsType>", Some(2)),
             ("<SmsType>1</SmsType>", Some(1)),
             ("<SmsType/>", None),
             ("<SmsType>bad</SmsType>", None),
